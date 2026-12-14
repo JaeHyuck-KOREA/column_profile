@@ -32,20 +32,29 @@ SET NOCOUNT ON;
 DECLARE @Schema         SYSNAME = N'dbo';          -- 스키마명, 전체는 N'%'
 DECLARE @Table          SYSNAME = N'TB_CUSTOMER';  -- 테이블명, 스키마 전체는 N'%'
 
+-- ===== 정확도 옵션 =====
+--   정확한 값이 필요하면 아래 4개를 바꾸세요 (전체를 다 읽으므로 시간·부하가 커집니다)
+--     @SampleOverRows = NULL, @ExactDistinct = 1, @LobFull = 1, @DirtyRead = 0
+DECLARE @SampleOverRows BIGINT  = 5000000;  -- 행수가 이보다 크면 TABLESAMPLE로 일부만 읽음 (NULL = 항상 전수)
+DECLARE @ExactDistinct  BIT     = 0;        -- 0 = 유니크 근사(오차 약 2%, 저부하) / 1 = 정확(메모리·tempdb 사용 큼)
+DECLARE @LobFull        BIT     = 0;        -- 0 = (n)varchar(max)·text는 앞 4000자만 / 1 = 전체 길이로 계산
+DECLARE @DirtyRead      BIT     = 1;        -- 1 = 잠금 없이 읽기(변경 중 데이터는 약간 틀릴 수 있음) / 0 = 커밋된 데이터만
+
 -- ===== 실행 옵션 (보통은 그대로) =====
 DECLARE @DryRun         BIT     = 0;        -- 1 = 대상 테이블·행수 목록만 보고 끝 (테이블을 읽지 않음)
 DECLARE @ExcludeFilter  SYSNAME = NULL;     -- 제외할 테이블 LIKE 패턴 (예: N'%_LOG'), NULL = 제외 없음
 DECLARE @OneResult      BIT     = 0;        -- 0 = 테이블마다 결과 창 / 1 = 한 결과 창으로 합침 (테이블 적을 때만)
 DECLARE @DelaySec       INT     = 2;        -- 테이블 사이 대기 초
 
-DECLARE @SampleOverRows BIGINT  = 5000000;  -- 행수가 이보다 크면 TABLESAMPLE로 일부만 읽음 (NULL = 항상 전수)
 DECLARE @SampleRows     INT     = 1000000;  -- 샘플링할 때 읽을 대략적 행수
-DECLARE @ExactDistinct  BIT     = 0;        -- 0 = 유니크 근사(저부하) / 1 = 정확(메모리·tempdb 사용 큼)
 DECLARE @SampleScanRows INT     = 1000;     -- 샘플값을 뽑을 때 읽는 앞쪽 행수
 DECLARE @MaxLen         INT     = 100;      -- 최소/최대/샘플값 표시 최대 글자수
 
 -- ===== 세션 옵션 (권한 불필요, 이 접속에만 적용) =====
-SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;  -- 공유 잠금을 잡지 않음 (통계용이라 더티리드 허용)
+IF @DirtyRead = 1
+    SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;  -- 공유 잠금을 잡지 않음 (변경 중인 데이터는 약간 틀릴 수 있음)
+ELSE
+    SET TRANSACTION ISOLATION LEVEL READ COMMITTED;    -- 커밋된 데이터만 읽음 (Azure SQL DB는 기본이 RCSI라 쓰기를 막지 않음)
 SET LOCK_TIMEOUT 5000;                             -- 잠금을 5초 넘게 기다리면 그 테이블은 건너뜀
 SET DEADLOCK_PRIORITY LOW;                         -- 교착이 생기면 이 세션이 먼저 양보
 
@@ -209,7 +218,10 @@ BEGIN
                CASE k.cat WHEN 'S' THEN REPLACE(@tplBlank, N'{x}', x.expr)
                           WHEN 'C' THEN NULL
                           ELSE x.expr END AS vexpr,
-               CASE k.cat WHEN 'D' THEN N', 121' ELSE N'' END AS fmt,
+               CASE WHEN k.cat = 'D' THEN N', 121'                                -- 날짜: yyyy-mm-dd hh:mi:ss.fff
+                    WHEN b.base IN ('float', 'real') THEN N', 3'                   -- 실수: 17자리 그대로 (반올림 없음)
+                    WHEN b.base IN ('money', 'smallmoney') THEN N', 2'             -- 금액: 소수 4자리 그대로
+                    ELSE N'' END AS fmt,
                -- 길이: 문자형은 글자 수, 정수·소수형은 문자로 바꾼 자릿수, 그 밖의 타입은 NULL
                CASE WHEN k.cat = 'S' THEN N'LEN(a.v{i})'
                     WHEN b.base IN ('tinyint', 'smallint', 'int', 'bigint', 'decimal', 'numeric')
@@ -217,7 +229,7 @@ BEGIN
                     END AS lexpr,
                CASE WHEN k.cat = 'C' THEN N'N''비영속 계산 컬럼: 부하 방지로 제외'''
                     WHEN k.cat = 'X' THEN N'N''통계 제외 타입: 행수·NULL만'''
-                    WHEN k.cat = 'S' AND (c.max_length = -1 OR b.base IN ('text', 'ntext'))
+                    WHEN k.cat = 'S' AND (c.max_length = -1 OR b.base IN ('text', 'ntext')) AND @LobFull = 0
                                      THEN N'N''앞 4000자 기준'''
                     ELSE N'NULL' END AS note
         FROM sys.columns AS c
@@ -235,6 +247,8 @@ BEGIN
                                 'money', 'smallmoney', 'bit', 'uniqueidentifier') THEN 'N'
                 ELSE 'X' END AS cat) AS k
         CROSS APPLY (SELECT CASE
+                WHEN k.cat = 'S' AND (c.max_length = -1 OR b.base IN ('text', 'ntext')) AND @LobFull = 1
+                     THEN N'CAST(' + QUOTENAME(c.name) + N' AS NVARCHAR(MAX))'
                 WHEN k.cat = 'S' AND (c.max_length = -1 OR b.base IN ('text', 'ntext'))
                      THEN N'CAST(SUBSTRING(' + QUOTENAME(c.name) + N', 1, 4000) AS NVARCHAR(4000))'
                 WHEN b.base = 'bit'
@@ -245,7 +259,8 @@ BEGIN
 
     SET @one = REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(@tplTable,
                    N'{method}', @method),
-                   N'{rows}', ISNULL(CAST(@rows AS NVARCHAR(20)), N'NULL')),
+                   N'{rows}', CASE WHEN @ts = N'' THEN N'g.cnt'      -- 전수 조회면 실제로 센 행수
+                                   ELSE ISNULL(CAST(@rows AS NVARCHAR(20)), N'NULL') END),
                    N'{tablesample}', @ts),
                    N'{agg}', @agg),
                    N'{s}', REPLACE(@s, N'''', N'''''')),

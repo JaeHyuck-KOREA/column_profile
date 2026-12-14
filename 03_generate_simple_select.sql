@@ -36,7 +36,10 @@ WITH cfg AS (
            1000000                 AS sample_rows,       -- 샘플링할 때 읽을 대략적 행수
            1000                    AS sample_scan_rows,  -- 샘플값을 뽑을 때 읽는 앞쪽 행수
            100                     AS max_len,           -- 최소/최대/샘플값 표시 최대 글자수
-           0                       AS exact_distinct     -- 0 = 유니크 근사(저부하) / 1 = 정확(부하 큼)
+           -- 정확한 값이 필요하면: sample_over_rows = NULL, exact_distinct = 1, lob_full = 1, dirty_read = 0
+           0                       AS exact_distinct,    -- 0 = 유니크 근사(오차 약 2%, 저부하) / 1 = 정확(부하 큼)
+           0                       AS lob_full,          -- 0 = (n)varchar(max)·text는 앞 4000자만 / 1 = 전체 길이로 계산
+           1                       AS dirty_read         -- 1 = WITH (NOLOCK) / 0 = 커밋된 데이터만 읽음
 ),
 tabs AS (   -- 대상 테이블 (메타데이터)
     SELECT t.object_id,
@@ -62,13 +65,16 @@ cols AS (   -- 컬럼 분류: S 문자 / D 날짜 / N 숫자·bit·GUID / X 통�
            ty.name AS typ,
            k.cat,
            x.expr,
-           CASE WHEN k.cat = 'S' AND (c.max_length = -1 OR b.base IN ('text', 'ntext')) THEN 1 ELSE 0 END AS is_lob,
+           b.base,
+           CASE WHEN k.cat = 'S' AND (c.max_length = -1 OR b.base IN ('text', 'ntext')) AND cfg.lob_full = 0
+                THEN 1 ELSE 0 END AS is_lob,
            -- 길이: 문자형은 글자 수, 정수·소수형은 문자로 바꾼 자릿수, 그 밖의 타입은 NULL
            CASE WHEN k.cat = 'S' THEN N'LEN(a.c{i})'
                 WHEN b.base IN ('tinyint', 'smallint', 'int', 'bigint', 'decimal', 'numeric')
                      THEN N'LEN(CONVERT(NVARCHAR(50), a.c{i}))'
                 END AS lexpr
     FROM tabs AS tb
+    CROSS JOIN cfg
     JOIN sys.columns AS c  ON c.object_id = tb.object_id
     JOIN sys.types   AS ty ON ty.user_type_id = c.user_type_id
     LEFT JOIN sys.computed_columns AS cc
@@ -84,6 +90,8 @@ cols AS (   -- 컬럼 분류: S 문자 / D 날짜 / N 숫자·bit·GUID / X 통�
                             'money', 'smallmoney', 'bit', 'uniqueidentifier') THEN 'N'
             ELSE 'X' END AS cat) AS k
     CROSS APPLY (SELECT CASE
+            WHEN k.cat = 'S' AND (c.max_length = -1 OR b.base IN ('text', 'ntext')) AND cfg.lob_full = 1
+                 THEN N'CAST(' + QUOTENAME(c.name) + N' AS NVARCHAR(MAX))'
             WHEN k.cat = 'S' AND (c.max_length = -1 OR b.base IN ('text', 'ntext'))
                  THEN N'CAST(SUBSTRING(' + QUOTENAME(c.name) + N', 1, 4000) AS NVARCHAR(4000))'
             WHEN b.base = 'bit'
@@ -120,7 +128,10 @@ frag AS (   -- 컬럼별 SQL 조각
     CROSS APPLY (SELECT CAST(c.i AS NVARCHAR(10)) AS si,
                         CAST(cfg.max_len AS NVARCHAR(10)) AS slen,
                         CASE WHEN cfg.exact_distinct = 1 THEN N'COUNT_BIG(DISTINCT ' ELSE N'APPROX_COUNT_DISTINCT(' END AS dfn) AS n
-    CROSS APPLY (SELECT CASE WHEN c.cat = 'D' THEN N', 121' ELSE N'' END AS fmt) AS f
+    CROSS APPLY (SELECT CASE WHEN c.cat = 'D' THEN N', 121'                       -- 날짜: yyyy-mm-dd hh:mi:ss.fff
+                             WHEN c.base IN ('float', 'real') THEN N', 3'          -- 실수: 17자리 그대로 (반올림 없음)
+                             WHEN c.base IN ('money', 'smallmoney') THEN N', 2'    -- 금액: 소수 4자리 그대로
+                             ELSE N'' END AS fmt) AS f
     CROSS APPLY (SELECT CASE c.cat
             WHEN 'S' THEN REPLACE(N'CASE WHEN REPLACE(REPLACE(REPLACE(REPLACE(REPLACE({x}, CHAR(9), N''''), CHAR(10), N''''), CHAR(13), N''''), NCHAR(160), N''''), NCHAR(12288), N'''') = N'''' THEN NULL ELSE {x} END',
                                   N'{x}', c.expr)
@@ -166,11 +177,11 @@ CROSS APPLY (SELECT REPLACE(CONCAT(
         N'WITH smp AS (   -- 샘플값용: 앞쪽 ', cfg.sample_scan_rows, N'행만 읽음~NL~',
         N'    SELECT TOP (', cfg.sample_scan_rows, N')~NL~',
         ISNULL(g.smp_list, N'        1 AS c0'), N'~NL~',
-        N'    FROM ', g.obj, N' WITH (NOLOCK)~NL~',
+        N'    FROM ', g.obj, CASE WHEN cfg.dirty_read = 1 THEN N' WITH (NOLOCK)' ELSE N'' END, N'~NL~',
         N'), agg AS (     -- 통계: 테이블 1회 스캔~NL~',
         N'    SELECT COUNT_BIG(*) AS cnt,~NL~',
         g.agg_list, N'~NL~',
-        N'    FROM ', g.obj, N' AS src ', g.ts, N'WITH (NOLOCK)~NL~',
+        N'    FROM ', g.obj, N' AS src ', g.ts, CASE WHEN cfg.dirty_read = 1 THEN N'WITH (NOLOCK)' ELSE N'' END, N'~NL~',
         N'    CROSS APPLY (SELECT~NL~',
         ISNULL(g.apply_list, N'        1 AS c0'), N'~NL~',
         N'    ) AS a~NL~',
@@ -178,7 +189,8 @@ CROSS APPLY (SELECT REPLACE(CONCAT(
         N'SELECT N''', REPLACE(g.schema_name, N'''', N''''''), N''' AS [스키마], N''',
                        REPLACE(g.table_name,  N'''', N''''''), N''' AS [테이블명],~NL~',
         N'       u.ord AS [컬럼순서], u.col AS [컬럼명], u.typ AS [타입],~NL~',
-        N'       CAST(', ISNULL(CAST(g.row_count AS NVARCHAR(20)), N'NULL'), N' AS BIGINT) AS [전체행수],~NL~',
+        N'       CAST(', CASE WHEN g.ts = N'' THEN N'agg.cnt'                    -- 전수 조회면 실제로 센 행수
+                              ELSE ISNULL(CAST(g.row_count AS NVARCHAR(20)), N'NULL') END, N' AS BIGINT) AS [전체행수],~NL~',
         N'       agg.cnt AS [조회행수], u.nulls AS [NULL건수],~NL~',
         N'       CAST(100.0 * u.nulls / NULLIF(agg.cnt, 0) AS DECIMAL(5, 2)) AS [NULL비율(%)],~NL~',
         N'       u.mn AS [최소값], u.mx AS [최대값], u.ln AS [최소길이], u.lx AS [최대길이],~NL~',

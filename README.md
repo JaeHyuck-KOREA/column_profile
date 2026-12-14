@@ -30,7 +30,7 @@ Azure SQL Database / Managed Instance, SQL Server 2019 이상에서 컬럼별 �
 
 스키마, 테이블명, 컬럼순서, 컬럼명, 타입, 전체행수, 조회행수, NULL건수, NULL비율(%), 최소값, 최대값, 최소길이, 최대길이, 유니크값수, 샘플값(최대 10건), 조회방식, 비고
 
-- 전체행수는 `sys.partitions` 메타데이터 기준이라 테이블을 읽지 않습니다.
+- 전체행수는 전수 조회면 실제로 센 행수, 샘플 조회면 `sys.partitions` 메타데이터 값입니다.
 - NULL비율은 조회행수 대비입니다. 문자형은 공백·탭·줄바꿈·NBSP·전각공백만 있는 값도 NULL로 셉니다.
 - 최소·최대·길이·유니크·샘플값은 NULL과 공백값을 뺀 값 기준이고, 문자형의 최소·최대는 사전순입니다.
 - 최소길이·최대길이
@@ -40,6 +40,20 @@ Azure SQL Database / Managed Instance, SQL Server 2019 이상에서 컬럼별 �
   - `(n)varchar(max)`·`text`는 앞 4000자만 보기 때문에 최대길이가 4000이면 실제로는 더 길 수 있습니다.
 - 샘플값은 서로 다른 값만 최대 10개입니다. 값 종류가 적거나 앞쪽 1000행에 값이 적으면 10개보다 적게 나옵니다.
 
+## 정확한 값이 필요할 때
+
+기본값은 운영 부하를 줄이는 쪽으로 맞춰져 있습니다. 정확한 값이 필요하면 아래 네 개를 바꾸세요. 전체를 다 읽기 때문에 시간과 부하가 커지니 업무 외 시간에 돌리세요.
+
+| 01_profile.sql | 03_generate_simple_select.sql (cfg) | 바뀌는 것 |
+|---|---|---|
+| `@SampleOverRows = NULL` | `NULL AS sample_over_rows` | 큰 테이블도 샘플링 없이 전체를 읽음 |
+| `@ExactDistinct = 1` | `1 AS exact_distinct` | 유니크값수를 근사치 대신 정확히 셈 (메모리·tempdb 사용 큼) |
+| `@LobFull = 1` | `1 AS lob_full` | `(n)varchar(max)`·`text`를 앞 4000자가 아니라 전체로 계산 |
+| `@DirtyRead = 0` | `0 AS dirty_read` | 커밋된 데이터만 읽음. Azure SQL Database는 기본이 RCSI라 이렇게 해도 업무 쓰기를 막지 않음 |
+
+전수 조회한 테이블은 `전체행수`에 메타데이터 값 대신 실제로 센 행수가 나옵니다.
+실수(`float`, `real`)는 17자리, 금액(`money`)은 소수 4자리까지 반올림 없이 표시합니다.
+
 ## 01_profile.sql 실행 옵션
 
 | 옵션 | 기본값 | 설명 |
@@ -48,9 +62,7 @@ Azure SQL Database / Managed Instance, SQL Server 2019 이상에서 컬럼별 �
 | `@ExcludeFilter` | NULL | 제외할 테이블 LIKE 패턴 (예: `N'%_LOG'`) |
 | `@OneResult` | 0 | 1이면 모든 테이블을 결과 창 하나로 합침. 대기 없이 한 쿼리로 돌고 하나만 실패해도 전체 실패하므로 테이블이 적을 때만 |
 | `@DelaySec` | 2 | 테이블 사이 대기 초 |
-| `@SampleOverRows` | 5,000,000 | 이보다 큰 테이블은 `TABLESAMPLE`로 일부만 읽음 |
 | `@SampleRows` | 1,000,000 | 샘플링할 때 읽을 대략적 행수 |
-| `@ExactDistinct` | 0 | 1이면 정확한 유니크 수 (메모리·tempdb 사용 큼) |
 | `@SampleScanRows` | 1000 | 샘플값을 뽑을 때 읽는 앞쪽 행수 |
 | `@MaxLen` | 100 | 최소/최대/샘플값 표시 최대 글자수 |
 
