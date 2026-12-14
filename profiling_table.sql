@@ -1,5 +1,5 @@
 /* =====================================================================
-   [1] 컬럼 프로파일링 - 바로 실행 (조회 권한 전용, 운영 저부하)
+   [1] 컬럼 프로파일링 - 바로 실행 (조회 권한 전용)
    대상: Azure SQL Database / Managed Instance, SQL Server 2019 이상
 
    ★ 사용법: 아래 @Schema, @Table 두 줄만 바꾸고 F5
@@ -8,6 +8,13 @@
        DB 전체         @Schema = N'%'     @Table = N'%'
        이름 일부       @Schema = N'dbo'   @Table = N'TB_CUST%'
      % 가 없으면 정확히 같은 이름만, % 가 있으면 패턴(LIKE)으로 찾습니다.
+
+   ★ 정확 / 샘플링은 @UseSampling 옵션으로 고릅니다.
+       @UseSampling = 0  -> 모든 테이블을 전체 읽어 정확한 값
+       @UseSampling = 1  -> @SampleOverRows 건 이상인 테이블만 샘플링(근사), 미만은 정확
+     정확: 전체 스캔, 유니크 정확, 긴 텍스트 전체 길이, 커밋된 데이터만
+     샘플: TABLESAMPLE로 약 @SampleRows행만, 유니크 근사(오차 약 2%), 긴 텍스트 앞 4000자, 잠금 없이(NOLOCK)
+     결과의 [조회방식] 칸에 "전수 / 정확" 또는 "샘플(...) / 근사"로 표시됩니다.
 
    ★ SELECT만 실행합니다.
      테이블·임시테이블(#)·테이블변수를 만들지 않고, 어떤 데이터도 쓰지 않습니다.
@@ -20,11 +27,9 @@
    부하 줄이는 장치
      - 테이블은 한 번에 하나씩 차례로 처리, 테이블 사이 @DelaySec초 대기
      - 통계는 테이블 1회 스캔으로 모든 컬럼을 한꺼번에 집계
-     - MAXDOP 1, 메모리 부여 상한 5%, READ UNCOMMITTED, 잠금 대기 5초
-     - 유니크값은 근사치(APPROX_COUNT_DISTINCT, 오차 약 2%)가 기본
-     - 큰 테이블은 TABLESAMPLE로 일부 페이지만 읽음
+     - MAXDOP 1, 메모리 부여 상한 5%, 잠금 대기 5초
      - 샘플값은 앞쪽 일부 행에서만 뽑음
-     - (n)varchar(max)/text는 앞 4000자만 사용, 비영속 계산 컬럼·외부 테이블은 제외
+     - 비영속 계산 컬럼·외부 테이블은 제외
    ===================================================================== */
 SET NOCOUNT ON;
 
@@ -32,29 +37,22 @@ SET NOCOUNT ON;
 DECLARE @Schema         SYSNAME = N'dbo';          -- 스키마명, 전체는 N'%'
 DECLARE @Table          SYSNAME = N'TB_CUSTOMER';  -- 테이블명, 스키마 전체는 N'%'
 
--- ===== 정확도 옵션 =====
---   정확한 값이 필요하면 아래 4개를 바꾸세요 (전체를 다 읽으므로 시간·부하가 커집니다)
---     @SampleOverRows = NULL, @ExactDistinct = 1, @LobFull = 1, @DirtyRead = 0
-DECLARE @SampleOverRows BIGINT  = 5000000;  -- 행수가 이보다 크면 TABLESAMPLE로 일부만 읽음 (NULL = 항상 전수)
-DECLARE @ExactDistinct  BIT     = 0;        -- 0 = 유니크 근사(오차 약 2%, 저부하) / 1 = 정확(메모리·tempdb 사용 큼)
-DECLARE @LobFull        BIT     = 0;        -- 0 = (n)varchar(max)·text는 앞 4000자만 / 1 = 전체 길이로 계산
-DECLARE @DirtyRead      BIT     = 1;        -- 1 = 잠금 없이 읽기(변경 중 데이터는 약간 틀릴 수 있음) / 0 = 커밋된 데이터만
+-- ===== 정확 / 샘플링 =====
+DECLARE @UseSampling    BIT     = 1;        -- 0 = 모든 테이블 정확 / 1 = 아래 기준 이상만 샘플링
+DECLARE @SampleOverRows BIGINT  = 1000000;  -- 샘플링 기준 행수 (이 건수 이상이면 샘플링)
+DECLARE @SampleRows     INT     = 1000000;  -- 샘플링할 때 읽을 대략적 행수
 
 -- ===== 실행 옵션 (보통은 그대로) =====
-DECLARE @DryRun         BIT     = 0;        -- 1 = 대상 테이블·행수 목록만 보고 끝 (테이블을 읽지 않음)
+DECLARE @DryRun         BIT     = 0;        -- 1 = 대상 테이블·행수·조회방식 목록만 보고 끝 (테이블을 읽지 않음)
 DECLARE @ExcludeFilter  SYSNAME = NULL;     -- 제외할 테이블 LIKE 패턴 (예: N'%_LOG'), NULL = 제외 없음
 DECLARE @OneResult      BIT     = 0;        -- 0 = 테이블마다 결과 창 / 1 = 한 결과 창으로 합침 (테이블 적을 때만)
 DECLARE @DelaySec       INT     = 2;        -- 테이블 사이 대기 초
-
-DECLARE @SampleRows     INT     = 1000000;  -- 샘플링할 때 읽을 대략적 행수
 DECLARE @SampleScanRows INT     = 1000;     -- 샘플값을 뽑을 때 읽는 앞쪽 행수
 DECLARE @MaxLen         INT     = 100;      -- 최소/최대/샘플값 표시 최대 글자수
 
 -- ===== 세션 옵션 (권한 불필요, 이 접속에만 적용) =====
-IF @DirtyRead = 1
-    SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;  -- 공유 잠금을 잡지 않음 (변경 중인 데이터는 약간 틀릴 수 있음)
-ELSE
-    SET TRANSACTION ISOLATION LEVEL READ COMMITTED;    -- 커밋된 데이터만 읽음 (Azure SQL DB는 기본이 RCSI라 쓰기를 막지 않음)
+SET TRANSACTION ISOLATION LEVEL READ COMMITTED;    -- 기본은 커밋된 데이터만 (Azure SQL DB는 기본이 RCSI라 쓰기를 막지 않음)
+                                                   -- 100만 건 이상 샘플 테이블만 WITH (NOLOCK)으로 잠금 없이 읽음
 SET LOCK_TIMEOUT 5000;                             -- 잠금을 5초 넘게 기다리면 그 테이블은 건너뜀
 SET DEADLOCK_PRIORITY LOW;                         -- 교착이 생기면 이 세션이 먼저 양보
 
@@ -94,9 +92,9 @@ BEGIN
            t.name AS [테이블명],
            r.row_count AS [전체행수],
            (SELECT COUNT(*) FROM sys.columns AS c WHERE c.object_id = t.object_id) AS [컬럼수],
-           CASE WHEN @SampleOverRows IS NOT NULL AND r.row_count > @SampleOverRows
-                THEN N'샘플(약 ' + CAST(@SampleRows AS NVARCHAR(20)) + N'행)'
-                ELSE N'전수' END AS [조회방식]
+           CASE WHEN @UseSampling = 1 AND r.row_count >= @SampleOverRows
+                THEN N'샘플(약 ' + CAST(@SampleRows AS NVARCHAR(20)) + N'행) / 근사'
+                ELSE N'전수 / 정확' END AS [조회방식]
     FROM sys.tables  AS t
     JOIN sys.schemas AS s ON s.schema_id = t.schema_id
     CROSS APPLY (SELECT SUM(p.rows) AS row_count FROM sys.partitions AS p
@@ -134,7 +132,7 @@ DECLARE
         N'({i}, N''{col}'', N''{type}'', g.n{i}, g.mn{i}, g.mx{i}, g.ln{i}, g.lx{i}, g.d{i}, {note})',
     @tplSmp NVARCHAR(MAX) =
         N'SELECT {i} AS ord, (SELECT STRING_AGG(LEFT(CONVERT(NVARCHAR(MAX), y.v{fmt}), @len), N'' | '') '
-      + N'FROM (SELECT DISTINCT TOP (10) x.v FROM (SELECT TOP (@smpRows) {v} AS v FROM {obj}) AS x '
+      + N'FROM (SELECT DISTINCT TOP (10) x.v FROM (SELECT TOP (@smpRows) {v} AS v FROM {obj}{hint}) AS x '
       + N'WHERE x.v IS NOT NULL) AS y) AS smp',
     @tplTable NVARCHAR(MAX) = N'SELECT N''{s}'' AS [스키마], N''{t}'' AS [테이블명],
        u.ord AS [컬럼순서], u.col AS [컬럼명], u.typ AS [타입],
@@ -154,7 +152,7 @@ DECLARE @s SYSNAME = N'', @t SYSNAME = N'', @ns SYSNAME, @nt SYSNAME, @oid INT, 
         @apply NVARCHAR(MAX), @agg NVARCHAR(MAX), @values NVARCHAR(MAX), @unions NVARCHAR(MAX),
         @one NVARCHAR(MAX), @all NVARCHAR(MAX), @sql NVARCHAR(MAX), @failed NVARCHAR(MAX),
         @delay CHAR(8), @start DATETIME2 = SYSDATETIME(),
-        @dfn NVARCHAR(50) = CASE WHEN @ExactDistinct = 1 THEN N'COUNT_BIG(DISTINCT ' ELSE N'APPROX_COUNT_DISTINCT(' END;
+        @dfn NVARCHAR(50), @LobFull BIT, @hint NVARCHAR(30);
 
 SET @delay = CONVERT(CHAR(8), DATEADD(SECOND, ISNULL(@DelaySec, 0), 0), 108);
 
@@ -178,12 +176,24 @@ BEGIN
     SELECT @s = @ns, @t = @nt, @k += 1;
     SET @obj = QUOTENAME(@s) + N'.' + QUOTENAME(@t);
 
-    IF @SampleOverRows IS NOT NULL AND @rows > @SampleOverRows
-        SELECT @ts     = N'TABLESAMPLE SYSTEM (' + CAST(@SampleRows AS NVARCHAR(20)) + N' ROWS)',
-               @method = N'샘플(약 ' + CAST(@SampleRows AS NVARCHAR(20)) + N'행)';
+    IF @UseSampling = 1 AND @rows >= @SampleOverRows
+    BEGIN
+        -- 큰 테이블: 일부만 읽고 근사치 (저부하)
+        SELECT @ts      = N'TABLESAMPLE SYSTEM (' + CAST(@SampleRows AS NVARCHAR(20)) + N' ROWS) WITH (NOLOCK)',
+               @hint    = N' WITH (NOLOCK)',            -- 잠금 없이 읽기
+               @method  = N'샘플(약 ' + CAST(@SampleRows AS NVARCHAR(20)) + N'행) / 근사',
+               @dfn     = N'APPROX_COUNT_DISTINCT(',   -- 유니크 근사 (오차 약 2%)
+               @LobFull = 0;                           -- 긴 텍스트는 앞 4000자만
+    END
     ELSE
-        SELECT @ts = N'', @method = N'전수';
-    IF @ExactDistinct = 0 SET @method = @method + N' / 유니크 근사';
+    BEGIN
+        -- 작은 테이블: 전체를 읽고 정확하게 (커밋된 데이터만)
+        SELECT @ts      = N'',
+               @hint    = N'',
+               @method  = N'전수 / 정확',
+               @dfn     = N'COUNT_BIG(DISTINCT ',      -- 유니크 정확
+               @LobFull = 1;                           -- 긴 텍스트도 전체 길이
+    END;
 
     -- 컬럼별 식 만들기 (메타데이터만 읽음)
     SELECT
@@ -203,9 +213,10 @@ BEGIN
                       N'{col}', REPLACE(d.col, N'''', N'''''')) AS NVARCHAR(MAX)), N', ')
                       WITHIN GROUP (ORDER BY d.i),
         @unions = STRING_AGG(CASE WHEN d.cat NOT IN ('C', 'X')
-                      THEN CAST(REPLACE(REPLACE(REPLACE(REPLACE(@tplSmp,
+                      THEN CAST(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(@tplSmp,
                           N'{i}', d.si),
                           N'{fmt}', d.fmt),
+                          N'{hint}', @hint),
                           N'{obj}', @obj),
                           N'{v}', d.vexpr) AS NVARCHAR(MAX)) END, N' UNION ALL ')
                       WITHIN GROUP (ORDER BY d.i)

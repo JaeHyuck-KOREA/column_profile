@@ -21,25 +21,26 @@
      3) 새 창 첫 줄의 "<?sql" 를 지우고 F5로 실행합니다.
         (마지막 줄 "--?>" 는 주석이라 그대로 둬도 됩니다.)
 
+   정확 / 샘플링 (cfg의 use_sampling)
+       0 -> 모든 테이블을 전체 읽어 정확한 값
+       1 -> sample_over_rows 건 이상인 테이블만 샘플링(근사), 미만은 정확
+     정확: 전체 스캔, 유니크 정확, 긴 텍스트 전체 길이, 커밋된 데이터만
+     샘플: TABLESAMPLE로 약 sample_rows행만, 유니크 근사(오차 약 2%), 긴 텍스트 앞 4000자, WITH (NOLOCK)
+
    만들어지는 SQL도 SELECT 한 문장이며 다음과 같이 부하를 줄입니다.
      - 통계는 테이블 1회 스캔으로 모든 컬럼을 한꺼번에 집계
-     - WITH (NOLOCK), MAXDOP 1, 메모리 부여 상한 5%
-     - 유니크값은 근사치(APPROX_COUNT_DISTINCT, 오차 약 2%)가 기본
-     - 큰 테이블은 TABLESAMPLE로 일부 페이지만 읽음
+     - MAXDOP 1, 메모리 부여 상한 5%
      - 샘플값은 앞쪽 일부 행에서만 뽑음
-     - (n)varchar(max)/text는 앞 4000자만 사용, 비영속 계산 컬럼은 제외
+     - 비영속 계산 컬럼은 제외
    ===================================================================== */
 WITH cfg AS (
     SELECT N'dbo'                  AS schema_filter,     -- 스키마명, 전체는 N'%'
            N'TB_CUSTOMER'          AS table_filter,      -- 테이블명, 스키마 전체는 N'%'  (% 가 있으면 LIKE 패턴)
-           CAST(5000000 AS BIGINT) AS sample_over_rows,  -- 행수가 이보다 크면 TABLESAMPLE로 일부만 읽음
+           1                       AS use_sampling,      -- 0 = 모든 테이블 정확 / 1 = 아래 기준 이상만 샘플링
+           CAST(1000000 AS BIGINT) AS sample_over_rows,  -- 샘플링 기준 행수 (이 건수 이상이면 샘플링)
            1000000                 AS sample_rows,       -- 샘플링할 때 읽을 대략적 행수
            1000                    AS sample_scan_rows,  -- 샘플값을 뽑을 때 읽는 앞쪽 행수
-           100                     AS max_len,           -- 최소/최대/샘플값 표시 최대 글자수
-           -- 정확한 값이 필요하면: sample_over_rows = NULL, exact_distinct = 1, lob_full = 1, dirty_read = 0
-           0                       AS exact_distinct,    -- 0 = 유니크 근사(오차 약 2%, 저부하) / 1 = 정확(부하 큼)
-           0                       AS lob_full,          -- 0 = (n)varchar(max)·text는 앞 4000자만 / 1 = 전체 길이로 계산
-           1                       AS dirty_read         -- 1 = WITH (NOLOCK) / 0 = 커밋된 데이터만 읽음
+           100                     AS max_len            -- 최소/최대/샘플값 표시 최대 글자수
 ),
 tabs AS (   -- 대상 테이블 (메타데이터)
     SELECT t.object_id,
@@ -47,7 +48,7 @@ tabs AS (   -- 대상 테이블 (메타데이터)
            t.name AS table_name,
            QUOTENAME(s.name) + N'.' + QUOTENAME(t.name) AS obj,
            r.row_count,
-           CASE WHEN r.row_count > cfg.sample_over_rows THEN 1 ELSE 0 END AS sampled
+           CASE WHEN cfg.use_sampling = 1 AND r.row_count >= cfg.sample_over_rows THEN 1 ELSE 0 END AS sampled
     FROM sys.tables  AS t
     JOIN sys.schemas AS s ON s.schema_id = t.schema_id
     CROSS JOIN cfg
@@ -66,7 +67,8 @@ cols AS (   -- 컬럼 분류: S 문자 / D 날짜 / N 숫자·bit·GUID / X 통�
            k.cat,
            x.expr,
            b.base,
-           CASE WHEN k.cat = 'S' AND (c.max_length = -1 OR b.base IN ('text', 'ntext')) AND cfg.lob_full = 0
+           tb.sampled,
+           CASE WHEN k.cat = 'S' AND (c.max_length = -1 OR b.base IN ('text', 'ntext')) AND tb.sampled = 1
                 THEN 1 ELSE 0 END AS is_lob,
            -- 길이: 문자형은 글자 수, 정수·소수형은 문자로 바꾼 자릿수, 그 밖의 타입은 NULL
            CASE WHEN k.cat = 'S' THEN N'LEN(a.c{i})'
@@ -90,7 +92,7 @@ cols AS (   -- 컬럼 분류: S 문자 / D 날짜 / N 숫자·bit·GUID / X 통�
                             'money', 'smallmoney', 'bit', 'uniqueidentifier') THEN 'N'
             ELSE 'X' END AS cat) AS k
     CROSS APPLY (SELECT CASE
-            WHEN k.cat = 'S' AND (c.max_length = -1 OR b.base IN ('text', 'ntext')) AND cfg.lob_full = 1
+            WHEN k.cat = 'S' AND (c.max_length = -1 OR b.base IN ('text', 'ntext')) AND tb.sampled = 0
                  THEN N'CAST(' + QUOTENAME(c.name) + N' AS NVARCHAR(MAX))'
             WHEN k.cat = 'S' AND (c.max_length = -1 OR b.base IN ('text', 'ntext'))
                  THEN N'CAST(SUBSTRING(' + QUOTENAME(c.name) + N', 1, 4000) AS NVARCHAR(4000))'
@@ -127,7 +129,7 @@ frag AS (   -- 컬럼별 SQL 조각
     CROSS JOIN cfg
     CROSS APPLY (SELECT CAST(c.i AS NVARCHAR(10)) AS si,
                         CAST(cfg.max_len AS NVARCHAR(10)) AS slen,
-                        CASE WHEN cfg.exact_distinct = 1 THEN N'COUNT_BIG(DISTINCT ' ELSE N'APPROX_COUNT_DISTINCT(' END AS dfn) AS n
+                        CASE WHEN c.sampled = 0 THEN N'COUNT_BIG(DISTINCT ' ELSE N'APPROX_COUNT_DISTINCT(' END AS dfn) AS n
     CROSS APPLY (SELECT CASE WHEN c.cat = 'D' THEN N', 121'                       -- 날짜: yyyy-mm-dd hh:mi:ss.fff
                              WHEN c.base IN ('float', 'real') THEN N', 3'          -- 실수: 17자리 그대로 (반올림 없음)
                              WHEN c.base IN ('money', 'smallmoney') THEN N', 2'    -- 금액: 소수 4자리 그대로
@@ -139,12 +141,12 @@ frag AS (   -- 컬럼별 SQL 조각
             ELSE c.expr END AS vexpr) AS v
 ),
 gen AS (    -- 테이블별로 조각 모으기 (~NL~ 은 나중에 줄바꿈으로 바뀜)
-    SELECT tb.schema_name, tb.table_name, tb.obj, tb.row_count, m.method, m.ts, l.*
+    SELECT tb.schema_name, tb.table_name, tb.obj, tb.row_count, tb.sampled, m.method, m.ts, l.*
     FROM tabs AS tb
     CROSS JOIN cfg
     CROSS APPLY (SELECT
-            CASE WHEN tb.sampled = 1 THEN N'샘플(약 ' + CAST(cfg.sample_rows AS NVARCHAR(20)) + N'행)' ELSE N'전수' END
-          + CASE WHEN cfg.exact_distinct = 1 THEN N'' ELSE N' / 유니크 근사' END AS method,
+            CASE WHEN tb.sampled = 1 THEN N'샘플(약 ' + CAST(cfg.sample_rows AS NVARCHAR(20)) + N'행) / 근사'
+                 ELSE N'전수 / 정확' END AS method,
             CASE WHEN tb.sampled = 1 THEN N'TABLESAMPLE SYSTEM (' + CAST(cfg.sample_rows AS NVARCHAR(20)) + N' ROWS) ' ELSE N'' END AS ts
         ) AS m
     CROSS APPLY (SELECT
@@ -177,11 +179,11 @@ CROSS APPLY (SELECT REPLACE(CONCAT(
         N'WITH smp AS (   -- 샘플값용: 앞쪽 ', cfg.sample_scan_rows, N'행만 읽음~NL~',
         N'    SELECT TOP (', cfg.sample_scan_rows, N')~NL~',
         ISNULL(g.smp_list, N'        1 AS c0'), N'~NL~',
-        N'    FROM ', g.obj, CASE WHEN cfg.dirty_read = 1 THEN N' WITH (NOLOCK)' ELSE N'' END, N'~NL~',
+        N'    FROM ', g.obj, CASE WHEN g.sampled = 1 THEN N' WITH (NOLOCK)' ELSE N'' END, N'~NL~',
         N'), agg AS (     -- 통계: 테이블 1회 스캔~NL~',
         N'    SELECT COUNT_BIG(*) AS cnt,~NL~',
         g.agg_list, N'~NL~',
-        N'    FROM ', g.obj, N' AS src ', g.ts, CASE WHEN cfg.dirty_read = 1 THEN N'WITH (NOLOCK)' ELSE N'' END, N'~NL~',
+        N'    FROM ', g.obj, N' AS src ', g.ts, CASE WHEN g.sampled = 1 THEN N'WITH (NOLOCK)' ELSE N'' END, N'~NL~',
         N'    CROSS APPLY (SELECT~NL~',
         ISNULL(g.apply_list, N'        1 AS c0'), N'~NL~',
         N'    ) AS a~NL~',
