@@ -9,6 +9,17 @@ Azure SQL Database / Managed Instance, SQL Server 2019 이상에서 컬럼별 �
 |---|---|
 | `01_profile_single_table.sql` | 테이블 하나 지정 (`@Schema`, `@Table`) |
 | `02_profile_schema_or_all.sql` | 스키마 단위, 테이블 묶음, DB 전체 (기본값은 미리보기 `@DryRun = 1`) |
+| `03_generate_simple_select.sql` | 변수·반복문 없는 단순 SELECT 버전. 테이블별 SELECT문을 만들어 줌 |
+
+## 03번: 단순 SELECT 버전
+
+변수, 반복문, 동적 SQL 없이 SELECT 한 문장으로만 동작합니다. 무엇이 실행되는지 눈으로 확인하고 돌리고 싶을 때 씁니다.
+
+1. 맨 위 `cfg`의 `schema_filter`, `table_filter`를 바꾸고 실행합니다. 이 쿼리는 시스템 카탈로그(`sys.*`)만 읽습니다.
+2. 결과에 테이블마다 한 줄씩 나옵니다. `[실행할_SQL]` 칸을 클릭하면 새 창에 그 테이블용 SELECT문이 열립니다.
+3. 새 창 첫 줄의 `<?sql`을 지우고 F5로 실행합니다. 마지막 줄 `--?>`는 주석이라 그대로 둬도 됩니다.
+
+만들어지는 SELECT문은 `WITH (NOLOCK)`, `MAXDOP 1`을 쓰고, 테이블을 한 번만 스캔합니다. 결과 항목과 부하 줄이는 방식은 01·02번과 같습니다.
 
 ## 결과 항목
 

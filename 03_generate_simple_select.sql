@@ -1,0 +1,178 @@
+/* =====================================================================
+   [3] 단순 SELECT 버전 - 테이블별 조회 SQL 만들기
+   대상: Azure SQL Database / Managed Instance, SQL Server 2019 이상
+
+   변수, 반복문, 동적 SQL 없이 SELECT 한 문장으로만 동작합니다.
+
+   사용법
+     1) 아래 cfg의 스키마·테이블을 바꾸고 이 쿼리를 실행합니다.
+        이 쿼리는 시스템 카탈로그(sys.*)만 읽고 실제 테이블은 읽지 않습니다.
+     2) 결과의 [실행할_SQL] 칸을 클릭하면 새 창에 SQL이 열립니다.
+     3) 새 창 첫 줄의 "<?sql" 를 지우고 F5로 실행합니다.
+        (마지막 줄 "--?>" 는 주석이라 그대로 둬도 됩니다.)
+
+   만들어지는 SQL도 SELECT 한 문장이며 다음과 같이 부하를 줄입니다.
+     - 통계는 테이블 1회 스캔으로 모든 컬럼을 한꺼번에 집계
+     - WITH (NOLOCK), MAXDOP 1, 메모리 부여 상한 5%
+     - 유니크값은 근사치(APPROX_COUNT_DISTINCT, 오차 약 2%)가 기본
+     - 큰 테이블은 TABLESAMPLE로 일부 페이지만 읽음
+     - 샘플값은 앞쪽 일부 행에서만 뽑음
+     - (n)varchar(max)/text는 앞 4000자만 사용, 비영속 계산 컬럼은 제외
+   ===================================================================== */
+WITH cfg AS (
+    SELECT N'dbo'                  AS schema_filter,     -- 스키마 (LIKE 패턴, N'%' = 전체)
+           N'TB_CUSTOMER'          AS table_filter,      -- 테이블 (LIKE 패턴, N'%' = 스키마 전체)
+           CAST(5000000 AS BIGINT) AS sample_over_rows,  -- 행수가 이보다 크면 TABLESAMPLE로 일부만 읽음
+           1000000                 AS sample_rows,       -- 샘플링할 때 읽을 대략적 행수
+           1000                    AS sample_scan_rows,  -- 샘플값을 뽑을 때 읽는 앞쪽 행수
+           100                     AS max_len,           -- 최소/최대/샘플값 표시 최대 글자수
+           0                       AS exact_distinct     -- 0 = 유니크 근사(저부하) / 1 = 정확(부하 큼)
+),
+tabs AS (   -- 대상 테이블 (메타데이터)
+    SELECT t.object_id,
+           s.name AS schema_name,
+           t.name AS table_name,
+           QUOTENAME(s.name) + N'.' + QUOTENAME(t.name) AS obj,
+           r.row_count,
+           CASE WHEN r.row_count > cfg.sample_over_rows THEN 1 ELSE 0 END AS sampled
+    FROM sys.tables  AS t
+    JOIN sys.schemas AS s ON s.schema_id = t.schema_id
+    CROSS JOIN cfg
+    CROSS APPLY (SELECT SUM(p.rows) AS row_count FROM sys.partitions AS p
+                  WHERE p.object_id = t.object_id AND p.index_id IN (0, 1)) AS r
+    WHERE t.is_ms_shipped = 0
+      AND t.is_external   = 0
+      AND s.name LIKE cfg.schema_filter
+      AND t.name LIKE cfg.table_filter
+),
+cols AS (   -- 컬럼 분류: S 문자 / D 날짜 / N 숫자·bit·GUID / X 통계 제외 타입 / C 비영속 계산 컬럼
+    SELECT c.object_id,
+           ROW_NUMBER() OVER (PARTITION BY c.object_id ORDER BY c.column_id) AS i,
+           c.name  AS col,
+           ty.name AS typ,
+           k.cat,
+           x.expr,
+           CASE WHEN k.cat = 'S' AND (c.max_length = -1 OR b.base IN ('text', 'ntext')) THEN 1 ELSE 0 END AS is_lob
+    FROM tabs AS tb
+    JOIN sys.columns AS c  ON c.object_id = tb.object_id
+    JOIN sys.types   AS ty ON ty.user_type_id = c.user_type_id
+    LEFT JOIN sys.computed_columns AS cc
+           ON cc.object_id = c.object_id AND cc.column_id = c.column_id
+    CROSS APPLY (SELECT CASE WHEN ty.is_assembly_type = 1 THEN ty.name
+                             ELSE TYPE_NAME(c.system_type_id) END AS base) AS b
+    CROSS APPLY (SELECT CASE
+            WHEN cc.is_persisted = 0 THEN 'C'
+            WHEN c.is_column_set = 1 THEN 'X'
+            WHEN b.base IN ('char', 'varchar', 'nchar', 'nvarchar', 'text', 'ntext') THEN 'S'
+            WHEN b.base IN ('date', 'datetime', 'datetime2', 'smalldatetime', 'datetimeoffset', 'time') THEN 'D'
+            WHEN b.base IN ('tinyint', 'smallint', 'int', 'bigint', 'decimal', 'numeric', 'float', 'real',
+                            'money', 'smallmoney', 'bit', 'uniqueidentifier') THEN 'N'
+            ELSE 'X' END AS cat) AS k
+    CROSS APPLY (SELECT CASE
+            WHEN k.cat = 'S' AND (c.max_length = -1 OR b.base IN ('text', 'ntext'))
+                 THEN N'CAST(SUBSTRING(' + QUOTENAME(c.name) + N', 1, 4000) AS NVARCHAR(4000))'
+            WHEN b.base = 'bit'
+                 THEN N'CAST(' + QUOTENAME(c.name) + N' AS TINYINT)'
+            ELSE QUOTENAME(c.name) END AS expr) AS x
+),
+frag AS (   -- 컬럼별 SQL 조각
+    SELECT c.object_id, c.i, c.cat,
+           N'        ' + v.vexpr + N' AS c' + n.si AS sel_item,
+           REPLACE(REPLACE(REPLACE(REPLACE(
+               CASE c.cat
+                   WHEN 'C' THEN N'        CAST(NULL AS BIGINT) AS n{i}, CAST(NULL AS NVARCHAR(4000)) AS mn{i}, CAST(NULL AS NVARCHAR(4000)) AS mx{i}, CAST(NULL AS BIGINT) AS d{i}'
+                   WHEN 'X' THEN N'        COUNT_BIG(CASE WHEN a.c{i} IS NULL THEN 1 END) AS n{i}, CAST(NULL AS NVARCHAR(4000)) AS mn{i}, CAST(NULL AS NVARCHAR(4000)) AS mx{i}, CAST(NULL AS BIGINT) AS d{i}'
+                   ELSE          N'        COUNT_BIG(CASE WHEN a.c{i} IS NULL THEN 1 END) AS n{i}, LEFT(CONVERT(NVARCHAR(MAX), MIN(a.c{i}){fmt}), {len}) AS mn{i}, LEFT(CONVERT(NVARCHAR(MAX), MAX(a.c{i}){fmt}), {len}) AS mx{i}, {dfn}a.c{i}) AS d{i}'
+               END,
+               N'{i}', n.si), N'{fmt}', f.fmt), N'{len}', n.slen), N'{dfn}', n.dfn) AS agg_item,
+           CONCAT(N'        (', n.si,
+                  N', N''', REPLACE(c.col, N'''', N''''''),
+                  N''', N''', REPLACE(c.typ, N'''', N''''''),
+                  N''', agg.n', n.si, N', agg.mn', n.si, N', agg.mx', n.si, N', agg.d', n.si, N', ',
+                  CASE WHEN c.cat = 'C' THEN N'N''비영속 계산 컬럼: 부하 방지로 제외'''
+                       WHEN c.cat = 'X' THEN N'N''통계 제외 타입: 행수·NULL만'''
+                       WHEN c.is_lob = 1 THEN N'N''앞 4000자 기준'''
+                       ELSE N'NULL' END,
+                  N')') AS val_item,
+           REPLACE(REPLACE(REPLACE(
+               N'    SELECT {i} AS ord, (SELECT STRING_AGG(LEFT(CONVERT(NVARCHAR(MAX), x.v{fmt}), {len}), N'' | '') FROM (SELECT DISTINCT TOP (10) c{i} AS v FROM smp WHERE c{i} IS NOT NULL) AS x) AS sv',
+               N'{i}', n.si), N'{fmt}', f.fmt), N'{len}', n.slen) AS union_item
+    FROM cols AS c
+    CROSS JOIN cfg
+    CROSS APPLY (SELECT CAST(c.i AS NVARCHAR(10)) AS si,
+                        CAST(cfg.max_len AS NVARCHAR(10)) AS slen,
+                        CASE WHEN cfg.exact_distinct = 1 THEN N'COUNT_BIG(DISTINCT ' ELSE N'APPROX_COUNT_DISTINCT(' END AS dfn) AS n
+    CROSS APPLY (SELECT CASE WHEN c.cat = 'D' THEN N', 121' ELSE N'' END AS fmt) AS f
+    CROSS APPLY (SELECT CASE c.cat
+            WHEN 'S' THEN REPLACE(N'CASE WHEN REPLACE(REPLACE(REPLACE(REPLACE(REPLACE({x}, CHAR(9), N''''), CHAR(10), N''''), CHAR(13), N''''), NCHAR(160), N''''), NCHAR(12288), N'''') = N'''' THEN NULL ELSE {x} END',
+                                  N'{x}', c.expr)
+            WHEN 'C' THEN NULL
+            ELSE c.expr END AS vexpr) AS v
+),
+gen AS (    -- 테이블별로 조각 모으기 (~NL~ 은 나중에 줄바꿈으로 바뀜)
+    SELECT tb.schema_name, tb.table_name, tb.obj, tb.row_count, m.method, m.ts, l.*
+    FROM tabs AS tb
+    CROSS JOIN cfg
+    CROSS APPLY (SELECT
+            CASE WHEN tb.sampled = 1 THEN N'샘플(약 ' + CAST(cfg.sample_rows AS NVARCHAR(20)) + N'행)' ELSE N'전수' END
+          + CASE WHEN cfg.exact_distinct = 1 THEN N'' ELSE N' / 유니크 근사' END AS method,
+            CASE WHEN tb.sampled = 1 THEN N'TABLESAMPLE SYSTEM (' + CAST(cfg.sample_rows AS NVARCHAR(20)) + N' ROWS) ' ELSE N'' END AS ts
+        ) AS m
+    CROSS APPLY (SELECT
+            COUNT(*) AS col_count,
+            STRING_AGG(CASE WHEN f.cat <> 'C' THEN CAST(f.sel_item AS NVARCHAR(MAX)) END, N',~NL~')
+                WITHIN GROUP (ORDER BY f.i) AS apply_list,
+            STRING_AGG(CASE WHEN f.cat NOT IN ('C', 'X') THEN CAST(f.sel_item AS NVARCHAR(MAX)) END, N',~NL~')
+                WITHIN GROUP (ORDER BY f.i) AS smp_list,
+            STRING_AGG(CAST(f.agg_item AS NVARCHAR(MAX)), N',~NL~')
+                WITHIN GROUP (ORDER BY f.i) AS agg_list,
+            STRING_AGG(CAST(f.val_item AS NVARCHAR(MAX)), N',~NL~')
+                WITHIN GROUP (ORDER BY f.i) AS val_list,
+            STRING_AGG(CASE WHEN f.cat NOT IN ('C', 'X') THEN CAST(f.union_item AS NVARCHAR(MAX)) END, N'~NL~    UNION ALL~NL~')
+                WITHIN GROUP (ORDER BY f.i) AS union_list
+        FROM frag AS f
+        WHERE f.object_id = tb.object_id
+        ) AS l
+)
+SELECT g.schema_name AS [스키마],
+       g.table_name  AS [테이블명],
+       g.row_count   AS [전체행수],
+       g.col_count   AS [컬럼수],
+       g.method      AS [조회방식],
+       (SELECT q.sql_text AS [processing-instruction(sql)] FOR XML PATH(''), TYPE) AS [실행할_SQL]
+FROM gen AS g
+CROSS JOIN cfg
+CROSS APPLY (SELECT REPLACE(CONCAT(
+        N'--~NL~',
+        N'-- ', g.obj, N'  전체행수(메타)=', g.row_count, N'  조회방식=', g.method, N'~NL~',
+        N'WITH smp AS (   -- 샘플값용: 앞쪽 ', cfg.sample_scan_rows, N'행만 읽음~NL~',
+        N'    SELECT TOP (', cfg.sample_scan_rows, N')~NL~',
+        ISNULL(g.smp_list, N'        1 AS c0'), N'~NL~',
+        N'    FROM ', g.obj, N' WITH (NOLOCK)~NL~',
+        N'), agg AS (     -- 통계: 테이블 1회 스캔~NL~',
+        N'    SELECT COUNT_BIG(*) AS cnt,~NL~',
+        g.agg_list, N'~NL~',
+        N'    FROM ', g.obj, N' AS src ', g.ts, N'WITH (NOLOCK)~NL~',
+        N'    CROSS APPLY (SELECT~NL~',
+        ISNULL(g.apply_list, N'        1 AS c0'), N'~NL~',
+        N'    ) AS a~NL~',
+        N')~NL~',
+        N'SELECT N''', REPLACE(g.schema_name, N'''', N''''''), N''' AS [스키마], N''',
+                       REPLACE(g.table_name,  N'''', N''''''), N''' AS [테이블명],~NL~',
+        N'       u.ord AS [컬럼순서], u.col AS [컬럼명], u.typ AS [타입],~NL~',
+        N'       CAST(', ISNULL(CAST(g.row_count AS NVARCHAR(20)), N'NULL'), N' AS BIGINT) AS [전체행수],~NL~',
+        N'       agg.cnt AS [조회행수], u.nulls AS [NULL건수],~NL~',
+        N'       CAST(100.0 * u.nulls / NULLIF(agg.cnt, 0) AS DECIMAL(5, 2)) AS [NULL비율(%)],~NL~',
+        N'       u.mn AS [최소값], u.mx AS [최대값], u.dc AS [유니크값수], s.sv AS [샘플값],~NL~',
+        N'       N''', g.method, N''' AS [조회방식], CAST(u.note AS NVARCHAR(200)) AS [비고]~NL~',
+        N'FROM agg~NL~',
+        N'CROSS APPLY (VALUES~NL~',
+        g.val_list, N'~NL~',
+        N') AS u (ord, col, typ, nulls, mn, mx, dc, note)~NL~',
+        N'LEFT JOIN (~NL~',
+        ISNULL(g.union_list, N'    SELECT 0 AS ord, CAST(NULL AS NVARCHAR(MAX)) AS sv'), N'~NL~',
+        N') AS s ON s.ord = u.ord~NL~',
+        N'ORDER BY u.ord~NL~',
+        N'OPTION (MAXDOP 1, MAX_GRANT_PERCENT = 5);~NL~',
+        N'--'), N'~NL~', NCHAR(10)) AS sql_text) AS q
+ORDER BY g.schema_name, g.table_name;
