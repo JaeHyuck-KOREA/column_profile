@@ -1,6 +1,13 @@
 /* =====================================================================
-   [1] 테이블 지정 컬럼 프로파일링 - 조회 권한 전용, 운영 저부하 버전
+   [1] 컬럼 프로파일링 - 바로 실행 (조회 권한 전용, 운영 저부하)
    대상: Azure SQL Database / Managed Instance, SQL Server 2019 이상
+
+   ★ 사용법: 아래 @Schema, @Table 두 줄만 바꾸고 F5
+       테이블 하나     @Schema = N'dbo'   @Table = N'TB_CUSTOMER'
+       스키마 전체     @Schema = N'dbo'   @Table = N'%'
+       DB 전체         @Schema = N'%'     @Table = N'%'
+       이름 일부       @Schema = N'dbo'   @Table = N'TB_CUST%'
+     % 가 없으면 정확히 같은 이름만, % 가 있으면 패턴(LIKE)으로 찾습니다.
 
    ★ SELECT만 실행합니다.
      테이블·임시테이블(#)·테이블변수를 만들지 않고, 어떤 데이터도 쓰지 않습니다.
@@ -8,36 +15,34 @@
 
    뽑는 항목
      테이블명, 컬럼명, 컬럼순서, 전체 행수, NULL 비율(공백 포함),
-     최소값, 최대값, 유니크값 개수, 샘플값(최대 10건)
+     최소값, 최대값, 최소길이, 최대길이, 유니크값 개수, 샘플값(최대 10건)
 
    부하 줄이는 장치
+     - 테이블은 한 번에 하나씩 차례로 처리, 테이블 사이 @DelaySec초 대기
      - 통계는 테이블 1회 스캔으로 모든 컬럼을 한꺼번에 집계
      - MAXDOP 1, 메모리 부여 상한 5%, READ UNCOMMITTED, 잠금 대기 5초
      - 유니크값은 근사치(APPROX_COUNT_DISTINCT, 오차 약 2%)가 기본
      - 큰 테이블은 TABLESAMPLE로 일부 페이지만 읽음
      - 샘플값은 앞쪽 일부 행에서만 뽑음
-     - (n)varchar(max)/text는 앞 4000자만 사용, 비영속 계산 컬럼은 제외
+     - (n)varchar(max)/text는 앞 4000자만 사용, 비영속 계산 컬럼·외부 테이블은 제외
    ===================================================================== */
 SET NOCOUNT ON;
 
--- ===== 설정 =====
-DECLARE @Schema         SYSNAME = N'dbo';          -- 스키마
-DECLARE @Table          SYSNAME = N'TB_CUSTOMER';  -- 테이블 (정확한 이름)
+-- ===== 대상 지정 =====
+DECLARE @Schema         SYSNAME = N'dbo';          -- 스키마명, 전체는 N'%'
+DECLARE @Table          SYSNAME = N'TB_CUSTOMER';  -- 테이블명, 스키마 전체는 N'%'
+
+-- ===== 실행 옵션 (보통은 그대로) =====
+DECLARE @DryRun         BIT     = 0;        -- 1 = 대상 테이블·행수 목록만 보고 끝 (테이블을 읽지 않음)
+DECLARE @ExcludeFilter  SYSNAME = NULL;     -- 제외할 테이블 LIKE 패턴 (예: N'%_LOG'), NULL = 제외 없음
+DECLARE @OneResult      BIT     = 0;        -- 0 = 테이블마다 결과 창 / 1 = 한 결과 창으로 합침 (테이블 적을 때만)
+DECLARE @DelaySec       INT     = 2;        -- 테이블 사이 대기 초
 
 DECLARE @SampleOverRows BIGINT  = 5000000;  -- 행수가 이보다 크면 TABLESAMPLE로 일부만 읽음 (NULL = 항상 전수)
 DECLARE @SampleRows     INT     = 1000000;  -- 샘플링할 때 읽을 대략적 행수
 DECLARE @ExactDistinct  BIT     = 0;        -- 0 = 유니크 근사(저부하) / 1 = 정확(메모리·tempdb 사용 큼)
 DECLARE @SampleScanRows INT     = 1000;     -- 샘플값을 뽑을 때 읽는 앞쪽 행수
 DECLARE @MaxLen         INT     = 100;      -- 최소/최대/샘플값 표시 최대 글자수
-
--- 아래는 [2]번 스크립트와 공용 변수 (수정 불필요)
-DECLARE @SchemaFilter   SYSNAME = @Schema;
-DECLARE @TableFilter    SYSNAME = @Table;
-DECLARE @ExcludeFilter  SYSNAME = NULL;
-DECLARE @Exact          BIT     = 1;
-DECLARE @DryRun         BIT     = 0;
-DECLARE @OneResult      BIT     = 0;
-DECLARE @DelaySec       INT     = 0;
 
 -- ===== 세션 옵션 (권한 불필요, 이 접속에만 적용) =====
 SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED;  -- 공유 잠금을 잡지 않음 (통계용이라 더티리드 허용)
@@ -53,20 +58,25 @@ BEGIN
 END;
 
 -- ===== 대상 테이블 확인 (메타데이터만 읽음) =====
-DECLARE @tcnt INT;
-SELECT @tcnt = COUNT(*)
+DECLARE @tcnt INT, @trows BIGINT, @msg NVARCHAR(2000);
+SELECT @tcnt = COUNT(*), @trows = SUM(r.row_count)
 FROM sys.tables  AS t
 JOIN sys.schemas AS s ON s.schema_id = t.schema_id
+CROSS APPLY (SELECT SUM(p.rows) AS row_count FROM sys.partitions AS p
+              WHERE p.object_id = t.object_id AND p.index_id IN (0, 1)) AS r
 WHERE t.is_ms_shipped = 0 AND t.is_external = 0
-  AND (   (@Exact = 1 AND s.name = @SchemaFilter AND t.name = @TableFilter)
-       OR (@Exact = 0 AND s.name LIKE @SchemaFilter AND t.name LIKE @TableFilter
-                      AND (@ExcludeFilter IS NULL OR t.name NOT LIKE @ExcludeFilter)));
+  AND (s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema))
+  AND (t.name = @Table  OR (CHARINDEX(N'%', @Table)  > 0 AND t.name LIKE @Table))
+  AND (@ExcludeFilter IS NULL OR t.name NOT LIKE @ExcludeFilter);
 
 IF @tcnt = 0
 BEGIN
     RAISERROR(N'조건에 맞는 테이블이 없습니다. 스키마·테이블 이름과 SELECT 권한을 확인하세요.', 16, 1);
     RETURN;
 END;
+
+SET @msg = CONCAT(N'대상: ', @tcnt, N'개 테이블, 전체 약 ', @trows, N'행');
+RAISERROR(N'%s', 0, 1, @msg) WITH NOWAIT;
 
 -- ===== 미리보기 모드: 대상 목록만 보여주고 끝 =====
 IF @DryRun = 1
@@ -83,9 +93,9 @@ BEGIN
     CROSS APPLY (SELECT SUM(p.rows) AS row_count FROM sys.partitions AS p
                   WHERE p.object_id = t.object_id AND p.index_id IN (0, 1)) AS r
     WHERE t.is_ms_shipped = 0 AND t.is_external = 0
-      AND (   (@Exact = 1 AND s.name = @SchemaFilter AND t.name = @TableFilter)
-           OR (@Exact = 0 AND s.name LIKE @SchemaFilter AND t.name LIKE @TableFilter
-                          AND (@ExcludeFilter IS NULL OR t.name NOT LIKE @ExcludeFilter)))
+      AND (s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema))
+      AND (t.name = @Table  OR (CHARINDEX(N'%', @Table)  > 0 AND t.name LIKE @Table))
+      AND (@ExcludeFilter IS NULL OR t.name NOT LIKE @ExcludeFilter)
     ORDER BY s.name, t.name;
 
     RAISERROR(N'미리보기만 했습니다. 실제로 실행하려면 @DryRun = 0 으로 바꾸세요.', 0, 1) WITH NOWAIT;
@@ -101,15 +111,18 @@ DECLARE
         N'COUNT_BIG(CASE WHEN a.v{i} IS NULL THEN 1 END) AS n{i}, '
       + N'LEFT(CONVERT(NVARCHAR(MAX), MIN(a.v{i}){fmt}), @len) AS mn{i}, '
       + N'LEFT(CONVERT(NVARCHAR(MAX), MAX(a.v{i}){fmt}), @len) AS mx{i}, '
+      + N'{lmin} AS ln{i}, {lmax} AS lx{i}, '
       + N'{dfn}a.v{i}) AS d{i}',
     @tplAggX NVARCHAR(MAX) =
         N'COUNT_BIG(CASE WHEN a.v{i} IS NULL THEN 1 END) AS n{i}, '
-      + N'CAST(NULL AS NVARCHAR(4000)) AS mn{i}, CAST(NULL AS NVARCHAR(4000)) AS mx{i}, CAST(NULL AS BIGINT) AS d{i}',
+      + N'CAST(NULL AS NVARCHAR(4000)) AS mn{i}, CAST(NULL AS NVARCHAR(4000)) AS mx{i}, '
+      + N'CAST(NULL AS INT) AS ln{i}, CAST(NULL AS INT) AS lx{i}, CAST(NULL AS BIGINT) AS d{i}',
     @tplAggC NVARCHAR(MAX) =
         N'CAST(NULL AS BIGINT) AS n{i}, '
-      + N'CAST(NULL AS NVARCHAR(4000)) AS mn{i}, CAST(NULL AS NVARCHAR(4000)) AS mx{i}, CAST(NULL AS BIGINT) AS d{i}',
+      + N'CAST(NULL AS NVARCHAR(4000)) AS mn{i}, CAST(NULL AS NVARCHAR(4000)) AS mx{i}, '
+      + N'CAST(NULL AS INT) AS ln{i}, CAST(NULL AS INT) AS lx{i}, CAST(NULL AS BIGINT) AS d{i}',
     @tplVal NVARCHAR(MAX) =
-        N'({i}, N''{col}'', N''{type}'', g.n{i}, g.mn{i}, g.mx{i}, g.d{i}, {note})',
+        N'({i}, N''{col}'', N''{type}'', g.n{i}, g.mn{i}, g.mx{i}, g.ln{i}, g.lx{i}, g.d{i}, {note})',
     @tplSmp NVARCHAR(MAX) =
         N'SELECT {i} AS ord, (SELECT STRING_AGG(LEFT(CONVERT(NVARCHAR(MAX), y.v{fmt}), @len), N'' | '') '
       + N'FROM (SELECT DISTINCT TOP (10) x.v FROM (SELECT TOP (@smpRows) {v} AS v FROM {obj}) AS x '
@@ -118,19 +131,20 @@ DECLARE
        u.ord AS [컬럼순서], u.col AS [컬럼명], u.typ AS [타입],
        CAST({rows} AS BIGINT) AS [전체행수], g.cnt AS [조회행수], u.nulls AS [NULL건수],
        CAST(100.0 * u.nulls / NULLIF(g.cnt, 0) AS DECIMAL(5, 2)) AS [NULL비율(%)],
-       u.mn AS [최소값], u.mx AS [최대값], u.dc AS [유니크값수], sm.smp AS [샘플값],
+       u.mn AS [최소값], u.mx AS [최대값], u.ln AS [최소길이], u.lx AS [최대길이],
+       u.dc AS [유니크값수], sm.smp AS [샘플값],
        N''{method}'' AS [조회방식], CAST(u.note AS NVARCHAR(200)) AS [비고]
 FROM (SELECT COUNT_BIG(*) AS cnt, {agg}
       FROM {obj} AS src {tablesample}
       CROSS APPLY (SELECT {apply}) AS a) AS g
-CROSS APPLY (VALUES {values}) AS u (ord, col, typ, nulls, mn, mx, dc, note)
+CROSS APPLY (VALUES {values}) AS u (ord, col, typ, nulls, mn, mx, ln, lx, dc, note)
 LEFT JOIN ({unions}) AS sm ON sm.ord = u.ord';
 
 DECLARE @s SYSNAME = N'', @t SYSNAME = N'', @ns SYSNAME, @nt SYSNAME, @oid INT, @rows BIGINT, @k INT = 0, @errs INT = 0,
         @obj NVARCHAR(600), @ts NVARCHAR(100), @method NVARCHAR(100),
         @apply NVARCHAR(MAX), @agg NVARCHAR(MAX), @values NVARCHAR(MAX), @unions NVARCHAR(MAX),
         @one NVARCHAR(MAX), @all NVARCHAR(MAX), @sql NVARCHAR(MAX), @failed NVARCHAR(MAX),
-        @msg NVARCHAR(2000), @delay CHAR(8), @start DATETIME2 = SYSDATETIME(),
+        @delay CHAR(8), @start DATETIME2 = SYSDATETIME(),
         @dfn NVARCHAR(50) = CASE WHEN @ExactDistinct = 1 THEN N'COUNT_BIG(DISTINCT ' ELSE N'APPROX_COUNT_DISTINCT(' END;
 
 SET @delay = CONVERT(CHAR(8), DATEADD(SECOND, ISNULL(@DelaySec, 0), 0), 108);
@@ -145,9 +159,9 @@ BEGIN
     FROM sys.tables  AS t
     JOIN sys.schemas AS s ON s.schema_id = t.schema_id
     WHERE t.is_ms_shipped = 0 AND t.is_external = 0
-      AND (   (@Exact = 1 AND s.name = @SchemaFilter AND t.name = @TableFilter)
-           OR (@Exact = 0 AND s.name LIKE @SchemaFilter AND t.name LIKE @TableFilter
-                          AND (@ExcludeFilter IS NULL OR t.name NOT LIKE @ExcludeFilter)))
+      AND (s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema))
+      AND (t.name = @Table  OR (CHARINDEX(N'%', @Table)  > 0 AND t.name LIKE @Table))
+      AND (@ExcludeFilter IS NULL OR t.name NOT LIKE @ExcludeFilter)
       AND (s.name > @s OR (s.name = @s AND t.name > @t))
     ORDER BY s.name, t.name;
 
@@ -167,8 +181,10 @@ BEGIN
         @apply  = STRING_AGG(CASE WHEN d.cat <> 'C'
                       THEN CAST(d.vexpr + N' AS v' + d.si AS NVARCHAR(MAX)) END, N', ')
                       WITHIN GROUP (ORDER BY d.i),
-        @agg    = STRING_AGG(CAST(REPLACE(REPLACE(REPLACE(
+        @agg    = STRING_AGG(CAST(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
                       CASE d.cat WHEN 'C' THEN @tplAggC WHEN 'X' THEN @tplAggX ELSE @tplAgg END,
+                      N'{lmin}', ISNULL(N'MIN(' + d.lexpr + N')', N'CAST(NULL AS INT)')),
+                      N'{lmax}', ISNULL(N'MAX(' + d.lexpr + N')', N'CAST(NULL AS INT)')),
                       N'{i}', d.si), N'{fmt}', d.fmt), N'{dfn}', @dfn) AS NVARCHAR(MAX)), N', ')
                       WITHIN GROUP (ORDER BY d.i),
         @values = STRING_AGG(CAST(REPLACE(REPLACE(REPLACE(REPLACE(@tplVal,
@@ -194,6 +210,11 @@ BEGIN
                           WHEN 'C' THEN NULL
                           ELSE x.expr END AS vexpr,
                CASE k.cat WHEN 'D' THEN N', 121' ELSE N'' END AS fmt,
+               -- 길이: 문자형은 글자 수, 정수·소수형은 문자로 바꾼 자릿수, 그 밖의 타입은 NULL
+               CASE WHEN k.cat = 'S' THEN N'LEN(a.v{i})'
+                    WHEN b.base IN ('tinyint', 'smallint', 'int', 'bigint', 'decimal', 'numeric')
+                         THEN N'LEN(CONVERT(NVARCHAR(50), a.v{i}))'
+                    END AS lexpr,
                CASE WHEN k.cat = 'C' THEN N'N''비영속 계산 컬럼: 부하 방지로 제외'''
                     WHEN k.cat = 'X' THEN N'N''통계 제외 타입: 행수·NULL만'''
                     WHEN k.cat = 'S' AND (c.max_length = -1 OR b.base IN ('text', 'ntext'))

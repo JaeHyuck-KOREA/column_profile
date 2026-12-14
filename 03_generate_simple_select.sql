@@ -4,6 +4,16 @@
 
    변수, 반복문, 동적 SQL 없이 SELECT 한 문장으로만 동작합니다.
 
+   대상 지정 (아래 cfg의 두 줄)
+       테이블 하나     schema_filter = N'dbo'   table_filter = N'TB_CUSTOMER'
+       스키마 전체     schema_filter = N'dbo'   table_filter = N'%'
+       DB 전체         schema_filter = N'%'     table_filter = N'%'
+     % 가 없으면 정확히 같은 이름만, % 가 있으면 패턴(LIKE)으로 찾습니다.
+
+   뽑는 항목
+     테이블명, 컬럼명, 컬럼순서, 전체 행수, NULL 비율(공백 포함),
+     최소값, 최대값, 최소길이, 최대길이, 유니크값 개수, 샘플값(최대 10건)
+
    사용법
      1) 아래 cfg의 스키마·테이블을 바꾸고 이 쿼리를 실행합니다.
         이 쿼리는 시스템 카탈로그(sys.*)만 읽고 실제 테이블은 읽지 않습니다.
@@ -20,8 +30,8 @@
      - (n)varchar(max)/text는 앞 4000자만 사용, 비영속 계산 컬럼은 제외
    ===================================================================== */
 WITH cfg AS (
-    SELECT N'dbo'                  AS schema_filter,     -- 스키마 (LIKE 패턴, N'%' = 전체)
-           N'TB_CUSTOMER'          AS table_filter,      -- 테이블 (LIKE 패턴, N'%' = 스키마 전체)
+    SELECT N'dbo'                  AS schema_filter,     -- 스키마명, 전체는 N'%'
+           N'TB_CUSTOMER'          AS table_filter,      -- 테이블명, 스키마 전체는 N'%'  (% 가 있으면 LIKE 패턴)
            CAST(5000000 AS BIGINT) AS sample_over_rows,  -- 행수가 이보다 크면 TABLESAMPLE로 일부만 읽음
            1000000                 AS sample_rows,       -- 샘플링할 때 읽을 대략적 행수
            1000                    AS sample_scan_rows,  -- 샘플값을 뽑을 때 읽는 앞쪽 행수
@@ -42,8 +52,8 @@ tabs AS (   -- 대상 테이블 (메타데이터)
                   WHERE p.object_id = t.object_id AND p.index_id IN (0, 1)) AS r
     WHERE t.is_ms_shipped = 0
       AND t.is_external   = 0
-      AND s.name LIKE cfg.schema_filter
-      AND t.name LIKE cfg.table_filter
+      AND (s.name = cfg.schema_filter OR (CHARINDEX(N'%', cfg.schema_filter) > 0 AND s.name LIKE cfg.schema_filter))
+      AND (t.name = cfg.table_filter  OR (CHARINDEX(N'%', cfg.table_filter)  > 0 AND t.name LIKE cfg.table_filter))
 ),
 cols AS (   -- 컬럼 분류: S 문자 / D 날짜 / N 숫자·bit·GUID / X 통계 제외 타입 / C 비영속 계산 컬럼
     SELECT c.object_id,
@@ -52,7 +62,12 @@ cols AS (   -- 컬럼 분류: S 문자 / D 날짜 / N 숫자·bit·GUID / X 통�
            ty.name AS typ,
            k.cat,
            x.expr,
-           CASE WHEN k.cat = 'S' AND (c.max_length = -1 OR b.base IN ('text', 'ntext')) THEN 1 ELSE 0 END AS is_lob
+           CASE WHEN k.cat = 'S' AND (c.max_length = -1 OR b.base IN ('text', 'ntext')) THEN 1 ELSE 0 END AS is_lob,
+           -- 길이: 문자형은 글자 수, 정수·소수형은 문자로 바꾼 자릿수, 그 밖의 타입은 NULL
+           CASE WHEN k.cat = 'S' THEN N'LEN(a.c{i})'
+                WHEN b.base IN ('tinyint', 'smallint', 'int', 'bigint', 'decimal', 'numeric')
+                     THEN N'LEN(CONVERT(NVARCHAR(50), a.c{i}))'
+                END AS lexpr
     FROM tabs AS tb
     JOIN sys.columns AS c  ON c.object_id = tb.object_id
     JOIN sys.types   AS ty ON ty.user_type_id = c.user_type_id
@@ -78,17 +93,20 @@ cols AS (   -- 컬럼 분류: S 문자 / D 날짜 / N 숫자·bit·GUID / X 통�
 frag AS (   -- 컬럼별 SQL 조각
     SELECT c.object_id, c.i, c.cat,
            N'        ' + v.vexpr + N' AS c' + n.si AS sel_item,
-           REPLACE(REPLACE(REPLACE(REPLACE(
+           REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(
                CASE c.cat
-                   WHEN 'C' THEN N'        CAST(NULL AS BIGINT) AS n{i}, CAST(NULL AS NVARCHAR(4000)) AS mn{i}, CAST(NULL AS NVARCHAR(4000)) AS mx{i}, CAST(NULL AS BIGINT) AS d{i}'
-                   WHEN 'X' THEN N'        COUNT_BIG(CASE WHEN a.c{i} IS NULL THEN 1 END) AS n{i}, CAST(NULL AS NVARCHAR(4000)) AS mn{i}, CAST(NULL AS NVARCHAR(4000)) AS mx{i}, CAST(NULL AS BIGINT) AS d{i}'
-                   ELSE          N'        COUNT_BIG(CASE WHEN a.c{i} IS NULL THEN 1 END) AS n{i}, LEFT(CONVERT(NVARCHAR(MAX), MIN(a.c{i}){fmt}), {len}) AS mn{i}, LEFT(CONVERT(NVARCHAR(MAX), MAX(a.c{i}){fmt}), {len}) AS mx{i}, {dfn}a.c{i}) AS d{i}'
+                   WHEN 'C' THEN N'        CAST(NULL AS BIGINT) AS n{i}, CAST(NULL AS NVARCHAR(4000)) AS mn{i}, CAST(NULL AS NVARCHAR(4000)) AS mx{i}, CAST(NULL AS INT) AS ln{i}, CAST(NULL AS INT) AS lx{i}, CAST(NULL AS BIGINT) AS d{i}'
+                   WHEN 'X' THEN N'        COUNT_BIG(CASE WHEN a.c{i} IS NULL THEN 1 END) AS n{i}, CAST(NULL AS NVARCHAR(4000)) AS mn{i}, CAST(NULL AS NVARCHAR(4000)) AS mx{i}, CAST(NULL AS INT) AS ln{i}, CAST(NULL AS INT) AS lx{i}, CAST(NULL AS BIGINT) AS d{i}'
+                   ELSE          N'        COUNT_BIG(CASE WHEN a.c{i} IS NULL THEN 1 END) AS n{i}, LEFT(CONVERT(NVARCHAR(MAX), MIN(a.c{i}){fmt}), {len}) AS mn{i}, LEFT(CONVERT(NVARCHAR(MAX), MAX(a.c{i}){fmt}), {len}) AS mx{i}, {lmin} AS ln{i}, {lmax} AS lx{i}, {dfn}a.c{i}) AS d{i}'
                END,
+               N'{lmin}', ISNULL(N'MIN(' + c.lexpr + N')', N'CAST(NULL AS INT)')),
+               N'{lmax}', ISNULL(N'MAX(' + c.lexpr + N')', N'CAST(NULL AS INT)')),
                N'{i}', n.si), N'{fmt}', f.fmt), N'{len}', n.slen), N'{dfn}', n.dfn) AS agg_item,
            CONCAT(N'        (', n.si,
                   N', N''', REPLACE(c.col, N'''', N''''''),
                   N''', N''', REPLACE(c.typ, N'''', N''''''),
-                  N''', agg.n', n.si, N', agg.mn', n.si, N', agg.mx', n.si, N', agg.d', n.si, N', ',
+                  N''', agg.n', n.si, N', agg.mn', n.si, N', agg.mx', n.si,
+                  N', agg.ln', n.si, N', agg.lx', n.si, N', agg.d', n.si, N', ',
                   CASE WHEN c.cat = 'C' THEN N'N''비영속 계산 컬럼: 부하 방지로 제외'''
                        WHEN c.cat = 'X' THEN N'N''통계 제외 타입: 행수·NULL만'''
                        WHEN c.is_lob = 1 THEN N'N''앞 4000자 기준'''
@@ -163,12 +181,13 @@ CROSS APPLY (SELECT REPLACE(CONCAT(
         N'       CAST(', ISNULL(CAST(g.row_count AS NVARCHAR(20)), N'NULL'), N' AS BIGINT) AS [전체행수],~NL~',
         N'       agg.cnt AS [조회행수], u.nulls AS [NULL건수],~NL~',
         N'       CAST(100.0 * u.nulls / NULLIF(agg.cnt, 0) AS DECIMAL(5, 2)) AS [NULL비율(%)],~NL~',
-        N'       u.mn AS [최소값], u.mx AS [최대값], u.dc AS [유니크값수], s.sv AS [샘플값],~NL~',
+        N'       u.mn AS [최소값], u.mx AS [최대값], u.ln AS [최소길이], u.lx AS [최대길이],~NL~',
+        N'       u.dc AS [유니크값수], s.sv AS [샘플값],~NL~',
         N'       N''', g.method, N''' AS [조회방식], CAST(u.note AS NVARCHAR(200)) AS [비고]~NL~',
         N'FROM agg~NL~',
         N'CROSS APPLY (VALUES~NL~',
         g.val_list, N'~NL~',
-        N') AS u (ord, col, typ, nulls, mn, mx, dc, note)~NL~',
+        N') AS u (ord, col, typ, nulls, mn, mx, ln, lx, dc, note)~NL~',
         N'LEFT JOIN (~NL~',
         ISNULL(g.union_list, N'    SELECT 0 AS ord, CAST(NULL AS NVARCHAR(MAX)) AS sv'), N'~NL~',
         N') AS s ON s.ord = u.ord~NL~',
