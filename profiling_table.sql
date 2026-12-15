@@ -260,7 +260,7 @@ BEGIN
                CASE k.cat WHEN 'S' THEN REPLACE(@tplBlank, N'{x}', x.expr)
                           WHEN 'C' THEN NULL
                           ELSE x.expr END AS vexpr,
-               CASE WHEN k.cat = 'D' THEN N', 121'                                -- 날짜: yyyy-mm-dd hh:mi:ss.fff
+               CASE WHEN k.cat = 'D' THEN N', 121'                                -- 날짜: 년-월-일 시각 (스타일 121)
                     WHEN b.base IN ('float', 'real') THEN N', 3'                   -- 실수: 17자리 그대로 (반올림 없음)
                     WHEN b.base IN ('money', 'smallmoney') THEN N', 2'             -- 금액: 소수 4자리 그대로
                     ELSE N'' END AS fmt,
