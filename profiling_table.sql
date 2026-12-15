@@ -14,7 +14,14 @@
        @UseSampling = 1  -> @SampleOverRows 건 이상인 테이블만 샘플링(근사), 미만은 정확
      정확: 전체 스캔, 유니크 정확, 긴 텍스트 전체 길이, 커밋된 데이터만
      샘플: TABLESAMPLE로 약 @SampleRows행만, 유니크 근사(오차 약 2%), 긴 텍스트 앞 4000자, 잠금 없이(NOLOCK)
+     정확 테이블에서 가장 오래 걸리는 건 유니크값수입니다. @ExactDistinct = 0 이면 그것만 근사로 셉니다.
      결과의 [조회방식] 칸에 "전수 / 정확" 또는 "샘플(...) / 근사"로 표시됩니다.
+
+   ★ 결과
+     테이블은 하나씩 차례로 읽고, 결과는 스크립트 안의 변수(메모리)에 모아 두었다가
+     마지막에 모든 테이블을 결과 창 하나로 보여줍니다. DB에는 아무것도 저장하지 않습니다.
+     메시지 탭에 테이블별 진행 상황과 걸린 시간이 나옵니다.
+     중간에 정지하면 합친 결과는 나오지 않으니, 오래 걸릴 것 같으면 @ShowEachTable = 1 로 두세요.
 
    ★ SELECT만 실행합니다.
      테이블·임시테이블(#)·테이블변수를 만들지 않고, 어떤 데이터도 쓰지 않습니다.
@@ -39,13 +46,14 @@ DECLARE @Table          SYSNAME = N'TB_CUSTOMER';  -- 테이블명, 스키마 �
 
 -- ===== 정확 / 샘플링 =====
 DECLARE @UseSampling    BIT     = 1;        -- 0 = 모든 테이블 정확 / 1 = 아래 기준 이상만 샘플링
+DECLARE @ExactDistinct  BIT     = 1;        -- 정확 테이블의 유니크값수: 1 = 정확(느림, tempdb 사용 큼) / 0 = 근사(오차 약 2%, 훨씬 빠름)
 DECLARE @SampleOverRows BIGINT  = 1000000;  -- 샘플링 기준 행수 (이 건수 이상이면 샘플링)
 DECLARE @SampleRows     INT     = 1000000;  -- 샘플링할 때 읽을 대략적 행수
 
 -- ===== 실행 옵션 (보통은 그대로) =====
 DECLARE @DryRun         BIT     = 0;        -- 1 = 대상 테이블·행수·조회방식 목록만 보고 끝 (테이블을 읽지 않음)
 DECLARE @ExcludeFilter  SYSNAME = NULL;     -- 제외할 테이블 LIKE 패턴 (예: N'%_LOG'), NULL = 제외 없음
-DECLARE @OneResult      BIT     = 0;        -- 0 = 테이블마다 결과 창 / 1 = 한 결과 창으로 합침 (테이블 적을 때만)
+DECLARE @ShowEachTable  BIT     = 0;        -- 1 = 테이블이 끝날 때마다 결과 창도 따로 보여줌 (마지막 합친 결과는 항상 나옴)
 DECLARE @DelaySec       INT     = 2;        -- 테이블 사이 대기 초
 DECLARE @SampleScanRows INT     = 1000;     -- 샘플값을 뽑을 때 읽는 앞쪽 행수
 DECLARE @MaxLen         INT     = 100;      -- 최소/최대/샘플값 표시 최대 글자수
@@ -134,13 +142,13 @@ DECLARE
         N'SELECT {i} AS ord, (SELECT STRING_AGG(LEFT(CONVERT(NVARCHAR(MAX), y.v{fmt}), @len), N'' | '') '
       + N'FROM (SELECT DISTINCT TOP (10) x.v FROM (SELECT TOP (@smpRows) {v} AS v FROM {obj}{hint}) AS x '
       + N'WHERE x.v IS NOT NULL) AS y) AS smp',
-    @tplTable NVARCHAR(MAX) = N'SELECT N''{s}'' AS [스키마], N''{t}'' AS [테이블명],
-       u.ord AS [컬럼순서], u.col AS [컬럼명], u.typ AS [타입],
-       CAST({rows} AS BIGINT) AS [전체행수], g.cnt AS [조회행수], u.nulls AS [NULL건수],
-       CAST(100.0 * u.nulls / NULLIF(g.cnt, 0) AS DECIMAL(5, 2)) AS [NULL비율(%)],
-       u.mn AS [최소값], u.mx AS [최대값], u.ln AS [최소길이], u.lx AS [최대길이],
-       u.dc AS [유니크값수], sm.smp AS [샘플값],
-       N''{method}'' AS [조회방식], CAST(u.note AS NVARCHAR(200)) AS [비고]
+    @tplTable NVARCHAR(MAX) = N'SELECT N''{s}'' AS schema_name, N''{t}'' AS table_name,
+       u.ord AS col_order, u.col AS column_name, u.typ AS data_type,
+       CAST({rows} AS BIGINT) AS total_rows, g.cnt AS scanned_rows, u.nulls AS null_count,
+       CAST(100.0 * u.nulls / NULLIF(g.cnt, 0) AS DECIMAL(5, 2)) AS null_pct,
+       u.mn AS min_value, u.mx AS max_value, u.ln AS min_len, u.lx AS max_len,
+       u.dc AS distinct_count, sm.smp AS sample_values,
+       N''{method}'' AS method, CAST(u.note AS NVARCHAR(200)) AS note
 FROM (SELECT COUNT_BIG(*) AS cnt, {agg}
       FROM {obj} AS src {tablesample}
       CROSS APPLY (SELECT {apply}) AS a) AS g
@@ -151,10 +159,33 @@ DECLARE @s SYSNAME = N'', @t SYSNAME = N'', @ns SYSNAME, @nt SYSNAME, @oid INT, 
         @obj NVARCHAR(600), @ts NVARCHAR(100), @method NVARCHAR(100),
         @apply NVARCHAR(MAX), @agg NVARCHAR(MAX), @values NVARCHAR(MAX), @unions NVARCHAR(MAX),
         @one NVARCHAR(MAX), @all NVARCHAR(MAX), @sql NVARCHAR(MAX), @failed NVARCHAR(MAX),
+        @j NVARCHAR(MAX), @tstart DATETIME2,
         @delay CHAR(8), @start DATETIME2 = SYSDATETIME(),
         @dfn NVARCHAR(50), @LobFull BIT, @hint NVARCHAR(30);
 
 SET @delay = CONVERT(CHAR(8), DATEADD(SECOND, ISNULL(@DelaySec, 0), 0), 108);
+
+-- 결과 표시용: 쌓아 둔 JSON을 표로 펼침
+DECLARE @showSql NVARCHAR(MAX) = N'SELECT * FROM OPENJSON(@j) WITH (
+    [스키마]       NVARCHAR(128)  ''$.schema_name'',
+    [테이블명]     NVARCHAR(128)  ''$.table_name'',
+    [컬럼순서]     INT            ''$.col_order'',
+    [컬럼명]       NVARCHAR(128)  ''$.column_name'',
+    [타입]         NVARCHAR(128)  ''$.data_type'',
+    [전체행수]     BIGINT         ''$.total_rows'',
+    [조회행수]     BIGINT         ''$.scanned_rows'',
+    [NULL건수]     BIGINT         ''$.null_count'',
+    [NULL비율(%)]  DECIMAL(5, 2)  ''$.null_pct'',
+    [최소값]       NVARCHAR(MAX)  ''$.min_value'',
+    [최대값]       NVARCHAR(MAX)  ''$.max_value'',
+    [최소길이]     BIGINT         ''$.min_len'',
+    [최대길이]     BIGINT         ''$.max_len'',
+    [유니크값수]   BIGINT         ''$.distinct_count'',
+    [샘플값]       NVARCHAR(MAX)  ''$.sample_values'',
+    [조회방식]     NVARCHAR(100)  ''$.method'',
+    [비고]         NVARCHAR(4000) ''$.note''
+) AS r
+ORDER BY [스키마], [테이블명], [컬럼순서];';
 
 -- ===== 테이블별 실행 (스키마명, 테이블명 순) =====
 WHILE 1 = 1
@@ -190,8 +221,8 @@ BEGIN
         -- 작은 테이블: 전체를 읽고 정확하게 (커밋된 데이터만)
         SELECT @ts      = N'',
                @hint    = N'',
-               @method  = N'전수 / 정확',
-               @dfn     = N'COUNT_BIG(DISTINCT ',      -- 유니크 정확
+               @method  = CASE WHEN @ExactDistinct = 1 THEN N'전수 / 정확' ELSE N'전수 / 정확(유니크만 근사)' END,
+               @dfn     = CASE WHEN @ExactDistinct = 1 THEN N'COUNT_BIG(DISTINCT ' ELSE N'APPROX_COUNT_DISTINCT(' END,
                @LobFull = 1;                           -- 긴 텍스트도 전체 길이
     END;
 
@@ -282,50 +313,45 @@ BEGIN
     SET @one = REPLACE(@one, N'{unions}',
                    ISNULL(@unions, N'SELECT 0 AS ord, CAST(NULL AS NVARCHAR(MAX)) AS smp'));
 
-    IF @OneResult = 1
-    BEGIN
-        -- 한 결과로 합칠 때는 끝에서 한 번에 실행
-        SET @all = ISNULL(@all + NCHAR(13) + NCHAR(10) + N'UNION ALL' + NCHAR(13) + NCHAR(10), N'') + @one;
-        SET @msg = CONCAT(N'[', @k, N'/', @tcnt, N'] ', @obj, N'  rows=', @rows, N'  ', @method, N'  (쿼리 준비)');
-        RAISERROR(N'%s', 0, 1, @msg) WITH NOWAIT;
-    END
-    ELSE
-    BEGIN
-        SET @msg = CONCAT(N'[', @k, N'/', @tcnt, N'] ', @obj, N'  rows=', @rows, N'  ', @method);
-        RAISERROR(N'%s', 0, 1, @msg) WITH NOWAIT;
+    SET @msg = CONCAT(N'[', @k, N'/', @tcnt, N'] ', @obj, N'  rows=', @rows, N'  ', @method);
+    RAISERROR(N'%s', 0, 1, @msg) WITH NOWAIT;
 
-        SET @sql = @one + N'
-ORDER BY [컬럼순서]
+    -- 테이블 결과를 JSON 문자열로 받아 변수(@all)에 쌓음 (테이블을 만들지 않음)
+    SET @sql = N'SELECT @j = (' + @one + N'
+FOR JSON PATH, INCLUDE_NULL_VALUES)
 OPTION (MAXDOP 1, MAX_GRANT_PERCENT = 5);';
-        BEGIN TRY
-            EXEC sp_executesql @sql, N'@len INT, @smpRows INT', @MaxLen, @SampleScanRows;
-        END TRY
-        BEGIN CATCH
-            SET @errs += 1;
-            SET @failed = CONCAT(@failed + N', ', @obj);
-            SET @msg = CONCAT(N'    -> 오류, 건너뜀: ', ERROR_MESSAGE());
-            RAISERROR(N'%s', 0, 1, @msg) WITH NOWAIT;
-        END CATCH;
-
-        IF @k < @tcnt AND ISNULL(@DelaySec, 0) > 0 WAITFOR DELAY @delay;
-    END;
-END;
-
-IF @OneResult = 1 AND @all IS NOT NULL
-BEGIN
-    SET @sql = @all + N'
-ORDER BY [스키마], [테이블명], [컬럼순서]
-OPTION (MAXDOP 1, MAX_GRANT_PERCENT = 5);';
-    RAISERROR(N'한 결과로 실행 중...', 0, 1) WITH NOWAIT;
+    SELECT @j = NULL, @tstart = SYSDATETIME();
     BEGIN TRY
-        EXEC sp_executesql @sql, N'@len INT, @smpRows INT', @MaxLen, @SampleScanRows;
+        EXEC sp_executesql @sql, N'@len INT, @smpRows INT, @j NVARCHAR(MAX) OUTPUT',
+             @MaxLen, @SampleScanRows, @j OUTPUT;
+        SET @msg = CONCAT(N'    -> 완료 (', DATEDIFF(SECOND, @tstart, SYSDATETIME()), N'초)');
+        RAISERROR(N'%s', 0, 1, @msg) WITH NOWAIT;
     END TRY
     BEGIN CATCH
         SET @errs += 1;
-        SET @msg = CONCAT(N'오류로 전체 실패: ', ERROR_MESSAGE(), N'  -> @OneResult = 0 으로 테이블별 실행하세요.');
+        SET @failed = CONCAT(@failed + N', ', @obj);
+        SET @msg = CONCAT(N'    -> 오류, 건너뜀 (', DATEDIFF(SECOND, @tstart, SYSDATETIME()), N'초): ', ERROR_MESSAGE());
         RAISERROR(N'%s', 0, 1, @msg) WITH NOWAIT;
+        -- 실패한 테이블도 결과에 한 줄로 남김
+        SET @j = (SELECT @s AS schema_name, @t AS table_name, @rows AS total_rows, @method AS method,
+                         N'[오류] ' + ERROR_MESSAGE() AS note
+                  FOR JSON PATH, INCLUDE_NULL_VALUES);
     END CATCH;
+
+    IF @j IS NOT NULL
+    BEGIN
+        SET @all = CASE WHEN @all IS NULL THEN @j
+                        ELSE LEFT(@all, LEN(@all) - 1) + N',' + STUFF(@j, 1, 1, N'') END;
+        IF @ShowEachTable = 1
+            EXEC sp_executesql @showSql, N'@j NVARCHAR(MAX)', @j;
+    END;
+
+    IF @k < @tcnt AND ISNULL(@DelaySec, 0) > 0 WAITFOR DELAY @delay;
 END;
+
+-- ===== 결과: 모든 테이블을 결과 창 하나로 =====
+IF @all IS NOT NULL
+    EXEC sp_executesql @showSql, N'@j NVARCHAR(MAX)', @all;
 
 SET @msg = CONCAT(N'완료: ', @k, N'개 테이블, 오류 ', @errs, N'건, ', DATEDIFF(SECOND, @start, SYSDATETIME()), N'초',
                   CASE WHEN @failed IS NOT NULL THEN N'  / 실패: ' + @failed END);
