@@ -13,8 +13,8 @@ SET NOCOUNT ON;
 -- [설정] ---------------------------------------------------------------
 DECLARE @Schema        SYSNAME       = N'dbo';     -- 스키마. 전체는 N'%'
 DECLARE @Tables        NVARCHAR(MAX) = N'%';       -- 테이블. 전체 N'%' / 하나 N'TB_A' / 여러 개 N'TB_A, TB_B' / 패턴 N'TB_%'
-DECLARE @MaxReadRows   BIGINT        = 1000000;   -- 이보다 큰 테이블은 약 이만큼만 샘플로 읽음. NULL = 전부 읽음(정확)
-DECLARE @ExactDistinct BIT           = 1;         -- 유니크값수: 1 = 정확(느림) / 0 = 근사(빠름, 오차 약 2%)
+DECLARE @MaxReadRows   BIGINT        = 1000000;   -- 이보다 큰 테이블은 약 이만큼만 샘플로 읽고 그 샘플 기준으로 계산. NULL = 전부 읽음
+DECLARE @ExactDistinct BIT           = 1;         -- 유니크값수: 1 = 정확히 셈 / 0 = 근사(빠름, 오차 약 2%). 큰 테이블 전체를 읽을 때 1이면 느림
 
 -- [고급] 보통은 그대로 두세요 -------------------------------------------
 DECLARE @DryRun        BIT           = 0;         -- 1 = 대상 테이블 목록·행수만 보고 끝 (테이블을 읽지 않음)
@@ -82,8 +82,9 @@ BEGIN
            r.row_count AS [전체행수],
            (SELECT COUNT(*) FROM sys.columns AS c WHERE c.object_id = t.object_id) AS [컬럼수],
            CASE WHEN @MaxReadRows IS NOT NULL AND r.row_count > @MaxReadRows
-                THEN N'샘플(약 ' + CAST(@MaxReadRows AS NVARCHAR(20)) + N'행) / 근사'
-                ELSE N'전수 / 정확' END AS [조회방식]
+                THEN N'샘플 약 ' + CAST(@MaxReadRows AS NVARCHAR(20)) + N'행'
+                ELSE N'전수' END
+         + CASE WHEN @ExactDistinct = 1 THEN N'' ELSE N', 유니크 근사' END AS [조회방식]
     FROM sys.tables  AS t
     JOIN sys.schemas AS s ON s.schema_id = t.schema_id
     CROSS APPLY (SELECT SUM(p.rows) AS row_count FROM sys.partitions AS p
@@ -199,19 +200,20 @@ BEGIN
 
     IF @MaxReadRows IS NOT NULL AND @rows > @MaxReadRows
     BEGIN
-        -- 큰 테이블: 일부만 읽고 근사치 (저부하)
+        -- 큰 테이블: 약 @MaxReadRows 행만 샘플로 읽고, 모든 값을 그 샘플 기준으로 계산
         SELECT @ts      = N'TABLESAMPLE SYSTEM (' + CAST(@MaxReadRows AS NVARCHAR(20)) + N' ROWS) WITH (NOLOCK)',
                @hint    = N' WITH (NOLOCK)',            -- 잠금 없이 읽기
-               @method  = N'샘플(약 ' + CAST(@MaxReadRows AS NVARCHAR(20)) + N'행) / 근사',
-               @dfn     = N'APPROX_COUNT_DISTINCT(',   -- 유니크 근사 (오차 약 2%)
+               @method  = N'샘플 약 ' + CAST(@MaxReadRows AS NVARCHAR(20)) + N'행'
+                        + CASE WHEN @ExactDistinct = 1 THEN N'' ELSE N', 유니크 근사' END,
+               @dfn     = CASE WHEN @ExactDistinct = 1 THEN N'COUNT_BIG(DISTINCT ' ELSE N'APPROX_COUNT_DISTINCT(' END,
                @LobFull = 0;                           -- 긴 텍스트는 앞 4000자만
     END
     ELSE
     BEGIN
-        -- 작은 테이블: 전체를 읽고 정확하게 (커밋된 데이터만)
+        -- 작은 테이블: 전체를 읽어서 계산 (커밋된 데이터만)
         SELECT @ts      = N'',
                @hint    = N'',
-               @method  = CASE WHEN @ExactDistinct = 1 THEN N'전수 / 정확' ELSE N'전수 / 정확(유니크만 근사)' END,
+               @method  = N'전수' + CASE WHEN @ExactDistinct = 1 THEN N'' ELSE N', 유니크 근사' END,
                @dfn     = CASE WHEN @ExactDistinct = 1 THEN N'COUNT_BIG(DISTINCT ' ELSE N'APPROX_COUNT_DISTINCT(' END,
                @LobFull = 1;                           -- 긴 텍스트도 전체 길이
     END;
