@@ -20,7 +20,10 @@ DECLARE @ExcludeTables   NVARCHAR(MAX) = NULL;       -- 제외할 테이블 (목
 DECLARE @Columns         NVARCHAR(MAX) = N'%';       -- 볼 컬럼 (예: N'CUST_ID, ORDER_NO' 또는 N'%_ID')
 
 -- [2. 읽는 범위·정확도] --------------------------------------------------
-DECLARE @MaxReadRows     BIGINT        = 1000000;   -- 이보다 큰 테이블은 약 이만큼만 샘플로 읽고 그 샘플 기준으로 계산. NULL = 전부 읽음
+--   기본값(1만 건 샘플 + 유니크 정확)은 테이블당 많아야 1만 건 안팎만 읽어서 가볍습니다.
+--   테이블 전체 기준의 정확한 값이 필요하면 업무 외 시간에 @MaxReadRows = NULL 로 바꾸고,
+--   큰 테이블이면 @ExactDistinct = 0 (유니크만 근사)도 같이 고려하세요.
+DECLARE @MaxReadRows     BIGINT        = 10000;     -- 이보다 큰 테이블은 약 이만큼만 샘플로 읽고 그 샘플 기준으로 계산. NULL = 전부 읽음(무거움)
 DECLARE @ExactDistinct   BIT           = 1;         -- 유니크값수: 1 = 정확히 셈 / 0 = 근사(빠름, 오차 약 2%)
 DECLARE @LobChars        INT           = 4000;      -- 긴 텍스트(max, text) 컬럼은 앞 N자만 사용. 0 = 긴 텍스트는 NULL 수만 / NULL = 전체 내용(매우 무거움)
 DECLARE @NoLock          BIT           = 0;         -- 1 = 잠금 없이 읽기(WITH NOLOCK, 변경 중인 데이터는 약간 틀릴 수 있음) / 0 = 커밋된 데이터만

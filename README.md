@@ -35,7 +35,7 @@
 
 | 옵션 | 기본값 | 설명 |
 |---|---|---|
-| `@MaxReadRows` | `1000000` | 이보다 큰 테이블은 약 이만큼만 샘플로 읽고 그 샘플 기준으로 계산. `NULL`이면 전부 읽음 |
+| `@MaxReadRows` | `10000` | 이보다 큰 테이블은 약 이만큼만 샘플로 읽고 그 샘플 기준으로 계산. `NULL`이면 전부 읽음(무거움) |
 | `@ExactDistinct` | `1` | 유니크값수. `1` 정확히 셈 / `0` 근사(빠름, 오차 약 2%) |
 | `@LobChars` | `4000` | 긴 텍스트(`max`, `text`)는 앞 N자만 사용. `0`이면 NULL 수만, `NULL`이면 전체 내용(매우 무거움) |
 | `@NoLock` | `0` | `1`이면 잠금 없이 읽기(`WITH (NOLOCK)`). 변경 중인 데이터는 약간 틀릴 수 있음 |
@@ -90,7 +90,7 @@ DECLARE @SampleValues  INT           = 0;      -- 샘플값 생략
 
 | 목적 | 설정 |
 |---|---|
-| 빠르게 훑어보기 | `@MaxReadRows = 10000`, `@ExactDistinct = 1` |
+| 빠르게 훑어보기 (기본값) | `@MaxReadRows = 10000`, `@ExactDistinct = 1` |
 | 건수·NULL은 전체 기준, 유니크만 근사 | `@MaxReadRows = NULL`, `@ExactDistinct = 0` |
 | 전부 정확하게 (가장 느림, 업무 외 시간) | `@MaxReadRows = NULL`, `@ExactDistinct = 1` |
 | 긴 텍스트 컬럼이 많아 느릴 때 | `@LobChars = 0` 또는 `200` |
