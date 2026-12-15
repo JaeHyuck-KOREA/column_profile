@@ -1,80 +1,30 @@
 /* =====================================================================
-   [1] 컬럼 프로파일링 - 바로 실행 (조회 권한 전용)
-   대상: Azure SQL Database / Managed Instance, SQL Server 2019 이상
+   컬럼 프로파일링 (조회 전용: 테이블을 만들거나 데이터를 바꾸지 않습니다)
 
-   ★ 대상 지정 (아래 @Schema, @Table, @TableList)
-       테이블 하나     @Schema = N'dbo'   @Table = N'TB_CUSTOMER'
-       스키마 전체     @Schema = N'dbo'   @Table = N'%'
-       DB 전체         @Schema = N'%'     @Table = N'%'
-       이름 일부       @Schema = N'dbo'   @Table = N'TB_CUST%'
-       테이블 목록     @Schema = N'dbo'   @TableList = N'TB_A, TB_B, TB_C'
-     % 가 없으면 정확히 같은 이름만, % 가 있으면 패턴(LIKE)으로 찾습니다.
-     @TableList 를 넣으면 @Table 은 무시합니다. 쉼표·세미콜론·공백·줄바꿈 어느 것으로 구분해도 되고
-     (엑셀이나 결과 그리드에서 복사한 목록을 그대로 붙여도 됨), 대괄호는 자동으로 지웁니다.
-     다른 스키마 테이블은 N'sales.TB_X' 처럼 스키마를 붙이면 @Schema 와 상관없이 찾습니다.
+   사용법: 아래 [설정] 4줄만 바꾸고 실행
+     SSMS    : F5
+     DBeaver : 전체 선택(Ctrl+A) 후 Ctrl+Enter   ※ Alt+X는 안 됩니다
 
-   ★ 실행 방법
-     SSMS     : 아무것도 선택하지 않고 F5
-     DBeaver  : 전체 선택(Ctrl+A) 후 Ctrl+Enter
-                (Alt+X 스크립트 실행은 문장을 쪼개서 보내 변수가 사라지므로 안 됩니다.
-                 진행 메시지는 Output 패널에 나오며, 결과는 기본 200행까지만 가져오니
-                 결과 창 아래 '모든 행 가져오기'를 누른 뒤 복사하세요.)
-
-   ★ 정확 / 샘플링은 @UseSampling 옵션으로 고릅니다.
-       @UseSampling = 0  -> 모든 테이블을 전체 읽어 정확한 값
-       @UseSampling = 1  -> @SampleOverRows 건 이상인 테이블만 샘플링(근사), 미만은 정확
-     정확: 전체 스캔, 유니크 정확, 긴 텍스트 전체 길이, 커밋된 데이터만
-     샘플: TABLESAMPLE로 약 @SampleRows행만, 유니크 근사(오차 약 2%), 긴 텍스트 앞 4000자, 잠금 없이(NOLOCK)
-     정확 테이블에서 가장 오래 걸리는 건 유니크값수입니다. @ExactDistinct = 0 이면 그것만 근사로 셉니다.
-     결과의 [조회방식] 칸에 "전수 / 정확" 또는 "샘플(...) / 근사"로 표시됩니다.
-
-   ★ 결과
-     테이블은 하나씩 차례로 읽고, 결과는 스크립트 안의 변수(메모리)에 모아 두었다가
-     마지막에 모든 테이블을 결과 창 하나로 보여줍니다. DB에는 아무것도 저장하지 않습니다.
-     (DB 호환성 수준이 130 미만이면 합치는 기능을 쓸 수 없어 테이블마다 결과가 따로 나옵니다.
-      메시지 탭/Output 패널에 그 안내가 먼저 나옵니다.)
-     메시지 탭에 테이블별 진행 상황과 걸린 시간이 나옵니다.
-     중간에 정지하면 합친 결과는 나오지 않으니, 오래 걸릴 것 같으면 @ShowEachTable = 1 로 두세요.
-
-   ★ SELECT만 실행합니다.
-     테이블·임시테이블(#)·테이블변수를 만들지 않고, 어떤 데이터도 쓰지 않습니다.
-     필요한 권한: 대상 테이블 SELECT (db_datareader 수준)
-
-   뽑는 항목
-     테이블명, 컬럼명, 컬럼순서, 전체 행수, NULL 비율(공백 포함),
-     최소값, 최대값, 최소길이, 최대길이, 유니크값 개수, 샘플값(최대 10건)
-
-   부하 줄이는 장치
-     - 테이블은 한 번에 하나씩 차례로 처리, 테이블 사이 @DelaySec초 대기
-     - 통계는 테이블 1회 스캔으로 모든 컬럼을 한꺼번에 집계
-     - MAXDOP 1, 메모리 부여 상한 5%, 잠금 대기 5초
-     - 샘플값은 앞쪽 일부 행에서만 뽑음
-     - 비영속 계산 컬럼·외부 테이블은 제외
+   결과: 모든 테이블의 컬럼별 통계가 결과 창 하나로 나옵니다.
+         진행 상황은 메시지 탭(DBeaver는 Output 패널)에 나옵니다.
    ===================================================================== */
 SET NOCOUNT ON;
 
--- ===== 대상 지정 =====
-DECLARE @Schema         SYSNAME = N'dbo';          -- 스키마명, 전체는 N'%'
-DECLARE @Table          SYSNAME = N'TB_CUSTOMER';  -- 테이블명, 스키마 전체는 N'%'
-DECLARE @TableList      NVARCHAR(MAX) = NULL;  -- 테이블 목록 (예: N'TB_A, TB_B, sales.TB_C'), NULL 이면 @Table 사용
+-- [설정] ---------------------------------------------------------------
+DECLARE @Schema        SYSNAME       = N'dbo';     -- 스키마. 전체는 N'%'
+DECLARE @Tables        NVARCHAR(MAX) = N'%';       -- 테이블. 전체 N'%' / 하나 N'TB_A' / 여러 개 N'TB_A, TB_B' / 패턴 N'TB_%'
+DECLARE @MaxReadRows   BIGINT        = 1000000;   -- 이보다 큰 테이블은 약 이만큼만 샘플로 읽음. NULL = 전부 읽음(정확)
+DECLARE @ExactDistinct BIT           = 1;         -- 유니크값수: 1 = 정확(느림) / 0 = 근사(빠름, 오차 약 2%)
 
--- ===== 정확 / 샘플링 =====
-DECLARE @UseSampling    BIT     = 1;        -- 0 = 모든 테이블 정확 / 1 = 아래 기준 이상만 샘플링
-DECLARE @ExactDistinct  BIT     = 1;        -- 정확 테이블의 유니크값수: 1 = 정확(느림, tempdb 사용 큼) / 0 = 근사(오차 약 2%, 훨씬 빠름)
-DECLARE @SampleOverRows BIGINT  = 1000000;  -- 샘플링 기준 행수 (이 건수 이상이면 샘플링)
-DECLARE @SampleRows     INT     = 1000000;  -- 샘플링할 때 읽을 대략적 행수
+-- [고급] 보통은 그대로 두세요 -------------------------------------------
+DECLARE @DryRun        BIT           = 0;         -- 1 = 대상 테이블 목록·행수만 보고 끝 (테이블을 읽지 않음)
+DECLARE @DelaySec      INT           = 2;         -- 테이블 사이 쉬는 초
 
--- ===== 실행 옵션 (보통은 그대로) =====
-DECLARE @DryRun         BIT     = 0;        -- 1 = 대상 테이블·행수·조회방식 목록만 보고 끝 (테이블을 읽지 않음)
-DECLARE @ExcludeFilter  SYSNAME = NULL;     -- 제외할 테이블 LIKE 패턴 (예: N'%_LOG'), NULL = 제외 없음
-DECLARE @ShowEachTable  BIT     = 0;        -- 1 = 테이블이 끝날 때마다 결과 창도 따로 보여줌 (마지막 합친 결과는 항상 나옴)
-DECLARE @DelaySec       INT     = 2;        -- 테이블 사이 대기 초
-DECLARE @SampleScanRows INT     = 1000;     -- 샘플값을 뽑을 때 읽는 앞쪽 행수
-DECLARE @MaxLen         INT     = 100;      -- 최소/최대/샘플값 표시 최대 글자수
+-- ===== 아래는 수정하지 마세요 =========================================
 
 -- ===== 세션 옵션 (권한 불필요, 이 접속에만 적용) =====
 SET TRANSACTION ISOLATION LEVEL READ COMMITTED;    -- 기본은 커밋된 데이터만 (Azure SQL DB는 기본이 RCSI라 쓰기를 막지 않음)
-                                                   -- 100만 건 이상 샘플 테이블만 WITH (NOLOCK)으로 잠금 없이 읽음
+                                                   -- 샘플로 읽는 큰 테이블만 WITH (NOLOCK)으로 잠금 없이 읽음
 SET LOCK_TIMEOUT 5000;                             -- 잠금을 5초 넘게 기다리면 그 테이블은 건너뜀
 SET DEADLOCK_PRIORITY LOW;                         -- 교착이 생기면 이 세션이 먼저 양보
 
@@ -86,12 +36,15 @@ BEGIN
     RETURN;
 END;
 
--- ===== 테이블 목록 정리: 쉼표·세미콜론·공백·탭·줄바꿈을 모두 구분자로, 대괄호는 제거 =====
+-- ===== 내부 고정값 =====
+DECLARE @SampleScanRows INT = 1000;   -- 샘플값을 뽑을 때 읽는 앞쪽 행수
+DECLARE @MaxLen         INT = 100;    -- 최소/최대/샘플값 표시 최대 글자수
+
+-- ===== @Tables 해석: % 가 있으면 패턴, 없으면 이름 목록 (쉼표·세미콜론·공백·줄바꿈 구분, 대괄호 제거) =====
+DECLARE @isPattern BIT = CASE WHEN CHARINDEX(N'%', @Tables) > 0 THEN 1 ELSE 0 END;
 DECLARE @list NVARCHAR(MAX) =
-    CASE WHEN NULLIF(LTRIM(RTRIM(ISNULL(@TableList, N''))), N'') IS NULL THEN NULL
-         ELSE N',' + REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(@TableList,
-                  N' ', N','), NCHAR(9), N','), NCHAR(10), N','), NCHAR(13), N','), N';', N','), N'[', N''), N']', N'') + N','
-    END;
+    N',' + REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(ISNULL(@Tables, N''),
+        N' ', N','), NCHAR(9), N','), NCHAR(10), N','), NCHAR(13), N','), N';', N','), N'[', N''), N']', N'') + N',';
 
 -- ===== 결과 합치기 가능 여부: OPENJSON은 DB 호환성 수준 130 이상에서만 동작 =====
 DECLARE @compat INT = (SELECT compatibility_level FROM sys.databases WHERE name = DB_NAME());
@@ -107,13 +60,10 @@ JOIN sys.schemas AS s ON s.schema_id = t.schema_id
 CROSS APPLY (SELECT SUM(p.rows) AS row_count FROM sys.partitions AS p
               WHERE p.object_id = t.object_id AND p.index_id IN (0, 1)) AS r
 WHERE t.is_ms_shipped = 0 AND t.is_external = 0
-  AND (   (@list IS NULL AND (s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema))
-                         AND (t.name = @Table  OR (CHARINDEX(N'%', @Table)  > 0 AND t.name LIKE @Table)))
-       OR (@list IS NOT NULL
-           AND (CHARINDEX(N',' + s.name + N'.' + t.name + N',', @list) > 0
-                OR ((s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema))
-                    AND CHARINDEX(N',' + t.name + N',', @list) > 0))))
-  AND (@ExcludeFilter IS NULL OR t.name NOT LIKE @ExcludeFilter);
+  AND (   (@isPattern = 1 AND (s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema)) AND t.name LIKE @Tables)
+       OR (@isPattern = 0 AND (CHARINDEX(N',' + s.name + N'.' + t.name + N',', @list) > 0
+                               OR ((s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema))
+                                   AND CHARINDEX(N',' + t.name + N',', @list) > 0))));
 
 IF @tcnt = 0
 BEGIN
@@ -131,21 +81,18 @@ BEGIN
            t.name AS [테이블명],
            r.row_count AS [전체행수],
            (SELECT COUNT(*) FROM sys.columns AS c WHERE c.object_id = t.object_id) AS [컬럼수],
-           CASE WHEN @UseSampling = 1 AND r.row_count >= @SampleOverRows
-                THEN N'샘플(약 ' + CAST(@SampleRows AS NVARCHAR(20)) + N'행) / 근사'
+           CASE WHEN @MaxReadRows IS NOT NULL AND r.row_count > @MaxReadRows
+                THEN N'샘플(약 ' + CAST(@MaxReadRows AS NVARCHAR(20)) + N'행) / 근사'
                 ELSE N'전수 / 정확' END AS [조회방식]
     FROM sys.tables  AS t
     JOIN sys.schemas AS s ON s.schema_id = t.schema_id
     CROSS APPLY (SELECT SUM(p.rows) AS row_count FROM sys.partitions AS p
                   WHERE p.object_id = t.object_id AND p.index_id IN (0, 1)) AS r
     WHERE t.is_ms_shipped = 0 AND t.is_external = 0
-      AND (   (@list IS NULL AND (s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema))
-                             AND (t.name = @Table  OR (CHARINDEX(N'%', @Table)  > 0 AND t.name LIKE @Table)))
-           OR (@list IS NOT NULL
-               AND (CHARINDEX(N',' + s.name + N'.' + t.name + N',', @list) > 0
-                    OR ((s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema))
-                        AND CHARINDEX(N',' + t.name + N',', @list) > 0))))
-      AND (@ExcludeFilter IS NULL OR t.name NOT LIKE @ExcludeFilter)
+      AND (   (@isPattern = 1 AND (s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema)) AND t.name LIKE @Tables)
+           OR (@isPattern = 0 AND (CHARINDEX(N',' + s.name + N'.' + t.name + N',', @list) > 0
+                                   OR ((s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema))
+                                       AND CHARINDEX(N',' + t.name + N',', @list) > 0))))
     ORDER BY s.name, t.name;
 
     RAISERROR(N'미리보기만 했습니다. 실제로 실행하려면 @DryRun = 0 으로 바꾸세요.', 0, 1) WITH NOWAIT;
@@ -239,13 +186,10 @@ BEGIN
     FROM sys.tables  AS t
     JOIN sys.schemas AS s ON s.schema_id = t.schema_id
     WHERE t.is_ms_shipped = 0 AND t.is_external = 0
-      AND (   (@list IS NULL AND (s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema))
-                             AND (t.name = @Table  OR (CHARINDEX(N'%', @Table)  > 0 AND t.name LIKE @Table)))
-           OR (@list IS NOT NULL
-               AND (CHARINDEX(N',' + s.name + N'.' + t.name + N',', @list) > 0
-                    OR ((s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema))
-                        AND CHARINDEX(N',' + t.name + N',', @list) > 0))))
-      AND (@ExcludeFilter IS NULL OR t.name NOT LIKE @ExcludeFilter)
+      AND (   (@isPattern = 1 AND (s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema)) AND t.name LIKE @Tables)
+           OR (@isPattern = 0 AND (CHARINDEX(N',' + s.name + N'.' + t.name + N',', @list) > 0
+                                   OR ((s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema))
+                                       AND CHARINDEX(N',' + t.name + N',', @list) > 0))))
       AND (s.name > @s OR (s.name = @s AND t.name > @t))
     ORDER BY s.name, t.name;
 
@@ -253,12 +197,12 @@ BEGIN
     SELECT @s = @ns, @t = @nt, @k += 1;
     SET @obj = QUOTENAME(@s) + N'.' + QUOTENAME(@t);
 
-    IF @UseSampling = 1 AND @rows >= @SampleOverRows
+    IF @MaxReadRows IS NOT NULL AND @rows > @MaxReadRows
     BEGIN
         -- 큰 테이블: 일부만 읽고 근사치 (저부하)
-        SELECT @ts      = N'TABLESAMPLE SYSTEM (' + CAST(@SampleRows AS NVARCHAR(20)) + N' ROWS) WITH (NOLOCK)',
+        SELECT @ts      = N'TABLESAMPLE SYSTEM (' + CAST(@MaxReadRows AS NVARCHAR(20)) + N' ROWS) WITH (NOLOCK)',
                @hint    = N' WITH (NOLOCK)',            -- 잠금 없이 읽기
-               @method  = N'샘플(약 ' + CAST(@SampleRows AS NVARCHAR(20)) + N'행) / 근사',
+               @method  = N'샘플(약 ' + CAST(@MaxReadRows AS NVARCHAR(20)) + N'행) / 근사',
                @dfn     = N'APPROX_COUNT_DISTINCT(',   -- 유니크 근사 (오차 약 2%)
                @LobFull = 0;                           -- 긴 텍스트는 앞 4000자만
     END
@@ -394,8 +338,6 @@ OPTION (MAXDOP 1, MAX_GRANT_PERCENT = 5);';
     BEGIN
         SET @all = CASE WHEN @all IS NULL THEN @j
                         ELSE LEFT(@all, LEN(@all) - 1) + N',' + STUFF(@j, 1, 1, N'') END;
-        IF @ShowEachTable = 1
-            EXEC sp_executesql @showSql, N'@j NVARCHAR(MAX)', @j;
     END;
 
     IF @k < @tcnt AND ISNULL(@DelaySec, 0) > 0 WAITFOR DELAY @delay;
