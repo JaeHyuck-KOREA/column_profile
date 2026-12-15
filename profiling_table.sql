@@ -154,7 +154,7 @@ DECLARE
       + N'CAST(NULL AS NVARCHAR(4000)) AS mn{i}, CAST(NULL AS NVARCHAR(4000)) AS mx{i}, '
       + N'CAST(NULL AS INT) AS ln{i}, CAST(NULL AS INT) AS lx{i}, CAST(NULL AS BIGINT) AS d{i}',
     @tplVal NVARCHAR(MAX) =
-        N'({i}, N''{col}'', N''{type}'', g.n{i}, g.mn{i}, g.mx{i}, g.ln{i}, g.lx{i}, g.d{i}, {note}, N''{nn}'', N''{idn}'', {idx})',
+        N'({i}, N''{col}'', N''{type}'', g.n{i}, g.mn{i}, g.mx{i}, g.ln{i}, g.lx{i}, g.d{i}, {note})',
     @tplSmp NVARCHAR(MAX) =
         N'SELECT {i} AS ord, (SELECT STRING_AGG(LEFT(CONVERT(NVARCHAR(MAX), y.v{fmt}), @len), N'' | '') '
       + N'FROM (SELECT {sdist}TOP (@smpN) x.v FROM (SELECT TOP (@smpRows) {v} AS v FROM {obj}{hint}) AS x '
@@ -167,21 +167,20 @@ DECLARE
        CASE WHEN g.cnt = 0 OR u.dc IS NULL OR u.nulls IS NULL THEN NULL
             WHEN u.nulls = 0 AND u.dc >= g.cnt * {pkratio} THEN N''{pkyes}''
             ELSE N''N'' END AS pk_candidate,
-       u.nn AS not_null, u.idn AS is_identity, CAST(u.idx AS NVARCHAR(4000)) AS key_index,
        u.mn AS min_value, u.mx AS max_value, u.ln AS min_len, u.lx AS max_len,
        sm.smp AS sample_values,
        N''{method}'' AS method, CAST(u.note AS NVARCHAR(200)) AS note
 FROM (SELECT COUNT_BIG(*) AS cnt, {agg}
       FROM {obj} AS src {tablesample}
       CROSS APPLY (SELECT {apply}) AS a) AS g
-CROSS APPLY (VALUES {values}) AS u (ord, col, typ, nulls, mn, mx, ln, lx, dc, note, nn, idn, idx)
+CROSS APPLY (VALUES {values}) AS u (ord, col, typ, nulls, mn, mx, ln, lx, dc, note)
 LEFT JOIN ({unions}) AS sm ON sm.ord = u.ord';
 
 -- 결과 컬럼 (한글 이름): 호환성 수준이 낮을 때 테이블별로 바로 보여줄 때 사용
 DECLARE @directCols NVARCHAR(MAX) = N'q.schema_name AS [스키마], q.table_name AS [테이블명], q.col_order AS [컬럼순서],
        q.column_name AS [컬럼명], q.data_type AS [타입], q.total_rows AS [전체행수], q.scanned_rows AS [조회행수],
        q.null_count AS [NULL건수], q.null_pct AS [NULL비율(%)], q.distinct_count AS [유니크값수],
-       q.pk_candidate AS [PK후보], q.not_null AS [NOT NULL], q.is_identity AS [IDENTITY], q.key_index AS [인덱스],
+       q.pk_candidate AS [PK후보],
        q.min_value AS [최소값], q.max_value AS [최대값], q.min_len AS [최소길이], q.max_len AS [최대길이],
        q.sample_values AS [샘플값], q.method AS [조회방식], q.note AS [비고]';
 
@@ -198,9 +197,6 @@ DECLARE @showSql NVARCHAR(MAX) = N'SELECT * FROM OPENJSON(@j) WITH (
     [NULL비율(%)]  DECIMAL(5, 2)  ''$.null_pct'',
     [유니크값수]   BIGINT         ''$.distinct_count'',
     [PK후보]       NVARCHAR(30)   ''$.pk_candidate'',
-    [NOT NULL]     NVARCHAR(1)    ''$.not_null'',
-    [IDENTITY]     NVARCHAR(1)    ''$.is_identity'',
-    [인덱스]       NVARCHAR(4000) ''$.key_index'',
     [최소값]       NVARCHAR(MAX)  ''$.min_value'',
     [최대값]       NVARCHAR(MAX)  ''$.max_value'',
     [최소길이]     BIGINT         ''$.min_len'',
@@ -282,12 +278,9 @@ BEGIN
                       N'{lmax}', ISNULL(N'MAX(' + d.lexpr + N')', N'CAST(NULL AS INT)')),
                       N'{i}', d.si), N'{fmt}', d.fmt), N'{dfn}', @dfn) AS NVARCHAR(MAX)), N', ')
                       WITHIN GROUP (ORDER BY d.i),
-        @values = STRING_AGG(CAST(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(@tplVal,
+        @values = STRING_AGG(CAST(REPLACE(REPLACE(REPLACE(REPLACE(@tplVal,
                       N'{i}', d.si),
                       N'{note}', d.note),
-                      N'{nn}', d.nn),
-                      N'{idn}', d.idn),
-                      N'{idx}', d.idx),
                       N'{type}', REPLACE(d.typ, N'''', N'''''')),
                       N'{col}', REPLACE(d.col, N'''', N'''''')) AS NVARCHAR(MAX)), N', ')
                       WITHIN GROUP (ORDER BY d.i),
@@ -323,10 +316,7 @@ BEGIN
                     WHEN k.cat = 'X' THEN N'N''통계 제외 타입: 행수·NULL만'''
                     WHEN L.is_lob = 1 AND @LobChars IS NOT NULL
                          THEN N'N''앞 ' + CAST(@LobChars AS NVARCHAR(10)) + N'자 기준'''
-                    ELSE N'NULL' END AS note,
-               CASE WHEN c.is_nullable = 0 THEN N'Y' ELSE N'N' END AS nn,
-               CASE WHEN c.is_identity = 1 THEN N'Y' ELSE N'N' END AS idn,
-               ISNULL(N'N''' + REPLACE(ix.idx, N'''', N'''''') + N'''', N'NULL') AS idx
+                    ELSE N'NULL' END AS note
         FROM sys.columns AS c
         JOIN sys.types   AS ty ON ty.user_type_id = c.user_type_id
         LEFT JOIN sys.computed_columns AS cc
@@ -354,18 +344,6 @@ BEGIN
                 WHEN b.base = 'bit'
                      THEN N'CAST(' + QUOTENAME(c.name) + N' AS TINYINT)'
                 ELSE QUOTENAME(c.name) END AS expr) AS x
-        -- 이 컬럼이 키로 들어간 PK·유니크·클러스터드 인덱스
-        OUTER APPLY (SELECT STRING_AGG(CAST(i.name + N'('
-                        + CASE WHEN i.is_primary_key = 1 THEN N'PK' WHEN i.is_unique = 1 THEN N'UNIQUE' ELSE N'CLUSTERED' END
-                        + CASE WHEN kc.n > 1 THEN N', ' + CAST(kc.n AS NVARCHAR(10)) + N'컬럼 복합' ELSE N'' END
-                        + N')' AS NVARCHAR(MAX)), N'; ') AS idx
-                     FROM sys.index_columns AS ic
-                     JOIN sys.indexes AS i ON i.object_id = ic.object_id AND i.index_id = ic.index_id
-                     CROSS APPLY (SELECT COUNT(*) AS n FROM sys.index_columns AS ic2
-                                   WHERE ic2.object_id = i.object_id AND ic2.index_id = i.index_id
-                                     AND ic2.key_ordinal > 0) AS kc
-                     WHERE ic.object_id = c.object_id AND ic.column_id = c.column_id AND ic.key_ordinal > 0
-                       AND (i.is_primary_key = 1 OR i.is_unique = 1 OR i.type = 1)) AS ix
         WHERE c.object_id = @oid
     ) AS d
     WHERE @cAll = 1
