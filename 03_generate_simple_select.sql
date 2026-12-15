@@ -8,7 +8,10 @@
        테이블 하나     schema_filter = N'dbo'   table_filter = N'TB_CUSTOMER'
        스키마 전체     schema_filter = N'dbo'   table_filter = N'%'
        DB 전체         schema_filter = N'%'     table_filter = N'%'
+       테이블 목록     schema_filter = N'dbo'   table_list   = N'TB_A, TB_B, TB_C'
      % 가 없으면 정확히 같은 이름만, % 가 있으면 패턴(LIKE)으로 찾습니다.
+     table_list 를 넣으면 table_filter 는 무시합니다. 쉼표·세미콜론·공백·줄바꿈 어느 것으로 구분해도 되고,
+     다른 스키마 테이블은 N'sales.TB_X' 처럼 스키마를 붙이면 됩니다.
 
    뽑는 항목
      테이블명, 컬럼명, 컬럼순서, 전체 행수, NULL 비율(공백 포함),
@@ -36,6 +39,7 @@
 WITH cfg AS (
     SELECT N'dbo'                  AS schema_filter,     -- 스키마명, 전체는 N'%'
            N'TB_CUSTOMER'          AS table_filter,      -- 테이블명, 스키마 전체는 N'%'  (% 가 있으면 LIKE 패턴)
+           CAST(NULL AS NVARCHAR(MAX)) AS table_list,    -- 테이블 목록 (예: N'TB_A, TB_B, sales.TB_C'), NULL 이면 table_filter 사용
            1                       AS use_sampling,      -- 0 = 모든 테이블 정확 / 1 = 아래 기준 이상만 샘플링
            CAST(1000000 AS BIGINT) AS sample_over_rows,  -- 샘플링 기준 행수 (이 건수 이상이면 샘플링)
            1000000                 AS sample_rows,       -- 샘플링할 때 읽을 대략적 행수
@@ -54,10 +58,19 @@ tabs AS (   -- 대상 테이블 (메타데이터)
     CROSS JOIN cfg
     CROSS APPLY (SELECT SUM(p.rows) AS row_count FROM sys.partitions AS p
                   WHERE p.object_id = t.object_id AND p.index_id IN (0, 1)) AS r
+    -- 테이블 목록 정리: 쉼표·세미콜론·공백·탭·줄바꿈을 모두 구분자로, 대괄호는 제거
+    CROSS APPLY (SELECT CASE WHEN NULLIF(LTRIM(RTRIM(ISNULL(cfg.table_list, N''))), N'') IS NULL THEN NULL
+                     ELSE N',' + REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(cfg.table_list,
+                              N' ', N','), NCHAR(9), N','), NCHAR(10), N','), NCHAR(13), N','), N';', N','), N'[', N''), N']', N'') + N','
+                     END AS lst) AS L
     WHERE t.is_ms_shipped = 0
       AND t.is_external   = 0
-      AND (s.name = cfg.schema_filter OR (CHARINDEX(N'%', cfg.schema_filter) > 0 AND s.name LIKE cfg.schema_filter))
-      AND (t.name = cfg.table_filter  OR (CHARINDEX(N'%', cfg.table_filter)  > 0 AND t.name LIKE cfg.table_filter))
+      AND (   (L.lst IS NULL AND (s.name = cfg.schema_filter OR (CHARINDEX(N'%', cfg.schema_filter) > 0 AND s.name LIKE cfg.schema_filter))
+                             AND (t.name = cfg.table_filter  OR (CHARINDEX(N'%', cfg.table_filter)  > 0 AND t.name LIKE cfg.table_filter)))
+           OR (L.lst IS NOT NULL
+               AND (CHARINDEX(N',' + s.name + N'.' + t.name + N',', L.lst) > 0
+                    OR ((s.name = cfg.schema_filter OR (CHARINDEX(N'%', cfg.schema_filter) > 0 AND s.name LIKE cfg.schema_filter))
+                        AND CHARINDEX(N',' + t.name + N',', L.lst) > 0))))
 ),
 cols AS (   -- 컬럼 분류: S 문자 / D 날짜 / N 숫자·bit·GUID / X 통계 제외 타입 / C 비영속 계산 컬럼
     SELECT c.object_id,

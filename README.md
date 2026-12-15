@@ -18,11 +18,29 @@ Azure SQL Database / Managed Instance, SQL Server 2019 이상에서 컬럼별 �
 | 스키마 전체 | `N'dbo'` | `N'%'` |
 | DB 전체 | `N'%'` | `N'%'` |
 | 이름 일부 | `N'dbo'` | `N'TB_CUST%'` |
+| 테이블 목록 | `N'dbo'` | 테이블 대신 목록: `N'TB_A, TB_B, TB_C'` |
 
 `%`가 없으면 정확히 같은 이름만 찾고, `%`가 있으면 패턴(LIKE)으로 찾습니다.
 
-- `profiling_table.sql`: 맨 위 `@Schema`, `@Table`
-- `03_generate_simple_select.sql`: 맨 위 `cfg`의 `schema_filter`, `table_filter`
+테이블 목록(`@TableList` / `table_list`)을 넣으면 테이블 이름 조건은 무시합니다.
+- 쉼표·세미콜론·공백·줄바꿈 어느 것으로 구분해도 됩니다. 엑셀이나 결과 그리드에서 복사한 목록을 그대로 붙여도 됩니다.
+- 대괄호(`[TB_A]`)는 자동으로 지웁니다.
+- 다른 스키마 테이블은 `sales.TB_X`처럼 스키마를 붙이면 스키마 조건과 상관없이 찾습니다.
+- 이름에 공백이 들어간 테이블은 목록으로 지정할 수 없습니다.
+
+- `profiling_table.sql`: 맨 위 `@Schema`, `@Table`, `@TableList`
+- `03_generate_simple_select.sql`: 맨 위 `cfg`의 `schema_filter`, `table_filter`, `table_list`
+
+## 실행 방법 (SSMS / DBeaver)
+
+| 툴 | 방법 |
+|---|---|
+| SSMS | 아무것도 선택하지 않고 F5 |
+| DBeaver | 전체 선택(Ctrl+A) 후 **Ctrl+Enter** |
+
+DBeaver의 Alt+X(스크립트 실행)는 문장을 `;` 단위로 쪼개서 보내기 때문에 변수가 사라져 에러가 납니다.
+DBeaver에서는 진행 메시지가 Output 패널에 나오고(끝날 때 한꺼번에 나올 수 있음), 결과는 기본 200행까지만 가져오니 결과 창 아래 '모든 행 가져오기'를 누른 뒤 복사하세요. 결과 Export는 쿼리를 다시 실행할 수 있으니 피하세요.
+03번을 DBeaver에서 쓸 때는 `[실행할_SQL]` 칸을 값 보기 창으로 열어 SQL을 복사하면 됩니다.
 
 ## 정확 / 샘플링
 
@@ -75,6 +93,7 @@ Azure SQL Database는 기본이 RCSI(읽기 커밋 스냅샷)라서 정확 모�
 
 - 메시지 탭에 `대상: N개 테이블, 전체 약 X행`, `[3/8] [dbo].[TB_X] rows=... 전수 / 정확`, `-> 완료 (12초)` 형태로 진행 상황과 테이블별 걸린 시간이 나옵니다.
 - 실패한 테이블은 건너뛰고, 최종 결과에 `[오류] ...` 한 줄로 남습니다.
+- 결과를 합치는 데 쓰는 `OPENJSON`은 DB 호환성 수준 130 이상에서만 동작합니다. 그보다 낮으면 스크립트가 자동으로 테이블마다 결과를 따로 보여주고, 메시지에 안내가 먼저 나옵니다.
 - 중간에 정지하면 합친 결과는 나오지 않습니다. 오래 걸릴 것 같으면 `@ShowEachTable = 1`로 두세요. 끝난 테이블 결과가 그때그때 보입니다.
 - 결과를 파일로 남기려면 결과 그리드에서 우클릭 → **Save Results As...** (CSV) 또는 **Copy with Headers** 후 엑셀에 붙여넣기.
 

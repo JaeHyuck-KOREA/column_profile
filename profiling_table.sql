@@ -2,12 +2,23 @@
    [1] 컬럼 프로파일링 - 바로 실행 (조회 권한 전용)
    대상: Azure SQL Database / Managed Instance, SQL Server 2019 이상
 
-   ★ 사용법: 아래 @Schema, @Table 두 줄만 바꾸고 F5
+   ★ 대상 지정 (아래 @Schema, @Table, @TableList)
        테이블 하나     @Schema = N'dbo'   @Table = N'TB_CUSTOMER'
        스키마 전체     @Schema = N'dbo'   @Table = N'%'
        DB 전체         @Schema = N'%'     @Table = N'%'
        이름 일부       @Schema = N'dbo'   @Table = N'TB_CUST%'
+       테이블 목록     @Schema = N'dbo'   @TableList = N'TB_A, TB_B, TB_C'
      % 가 없으면 정확히 같은 이름만, % 가 있으면 패턴(LIKE)으로 찾습니다.
+     @TableList 를 넣으면 @Table 은 무시합니다. 쉼표·세미콜론·공백·줄바꿈 어느 것으로 구분해도 되고
+     (엑셀이나 결과 그리드에서 복사한 목록을 그대로 붙여도 됨), 대괄호는 자동으로 지웁니다.
+     다른 스키마 테이블은 N'sales.TB_X' 처럼 스키마를 붙이면 @Schema 와 상관없이 찾습니다.
+
+   ★ 실행 방법
+     SSMS     : 아무것도 선택하지 않고 F5
+     DBeaver  : 전체 선택(Ctrl+A) 후 Ctrl+Enter
+                (Alt+X 스크립트 실행은 문장을 쪼개서 보내 변수가 사라지므로 안 됩니다.
+                 진행 메시지는 Output 패널에 나오며, 결과는 기본 200행까지만 가져오니
+                 결과 창 아래 '모든 행 가져오기'를 누른 뒤 복사하세요.)
 
    ★ 정확 / 샘플링은 @UseSampling 옵션으로 고릅니다.
        @UseSampling = 0  -> 모든 테이블을 전체 읽어 정확한 값
@@ -20,6 +31,8 @@
    ★ 결과
      테이블은 하나씩 차례로 읽고, 결과는 스크립트 안의 변수(메모리)에 모아 두었다가
      마지막에 모든 테이블을 결과 창 하나로 보여줍니다. DB에는 아무것도 저장하지 않습니다.
+     (DB 호환성 수준이 130 미만이면 합치는 기능을 쓸 수 없어 테이블마다 결과가 따로 나옵니다.
+      메시지 탭/Output 패널에 그 안내가 먼저 나옵니다.)
      메시지 탭에 테이블별 진행 상황과 걸린 시간이 나옵니다.
      중간에 정지하면 합친 결과는 나오지 않으니, 오래 걸릴 것 같으면 @ShowEachTable = 1 로 두세요.
 
@@ -43,6 +56,7 @@ SET NOCOUNT ON;
 -- ===== 대상 지정 =====
 DECLARE @Schema         SYSNAME = N'dbo';          -- 스키마명, 전체는 N'%'
 DECLARE @Table          SYSNAME = N'TB_CUSTOMER';  -- 테이블명, 스키마 전체는 N'%'
+DECLARE @TableList      NVARCHAR(MAX) = NULL;  -- 테이블 목록 (예: N'TB_A, TB_B, sales.TB_C'), NULL 이면 @Table 사용
 
 -- ===== 정확 / 샘플링 =====
 DECLARE @UseSampling    BIT     = 1;        -- 0 = 모든 테이블 정확 / 1 = 아래 기준 이상만 샘플링
@@ -72,6 +86,19 @@ BEGIN
     RETURN;
 END;
 
+-- ===== 테이블 목록 정리: 쉼표·세미콜론·공백·탭·줄바꿈을 모두 구분자로, 대괄호는 제거 =====
+DECLARE @list NVARCHAR(MAX) =
+    CASE WHEN NULLIF(LTRIM(RTRIM(ISNULL(@TableList, N''))), N'') IS NULL THEN NULL
+         ELSE N',' + REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(@TableList,
+                  N' ', N','), NCHAR(9), N','), NCHAR(10), N','), NCHAR(13), N','), N';', N','), N'[', N''), N']', N'') + N','
+    END;
+
+-- ===== 결과 합치기 가능 여부: OPENJSON은 DB 호환성 수준 130 이상에서만 동작 =====
+DECLARE @compat INT = (SELECT compatibility_level FROM sys.databases WHERE name = DB_NAME());
+DECLARE @CanCombine BIT = CASE WHEN @compat >= 130 THEN 1 ELSE 0 END;
+IF @CanCombine = 0
+    RAISERROR(N'DB 호환성 수준이 %d 이라 결과를 하나로 합칠 수 없습니다. 테이블마다 결과가 따로 나옵니다.', 0, 1, @compat) WITH NOWAIT;
+
 -- ===== 대상 테이블 확인 (메타데이터만 읽음) =====
 DECLARE @tcnt INT, @trows BIGINT, @msg NVARCHAR(2000);
 SELECT @tcnt = COUNT(*), @trows = SUM(r.row_count)
@@ -80,8 +107,12 @@ JOIN sys.schemas AS s ON s.schema_id = t.schema_id
 CROSS APPLY (SELECT SUM(p.rows) AS row_count FROM sys.partitions AS p
               WHERE p.object_id = t.object_id AND p.index_id IN (0, 1)) AS r
 WHERE t.is_ms_shipped = 0 AND t.is_external = 0
-  AND (s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema))
-  AND (t.name = @Table  OR (CHARINDEX(N'%', @Table)  > 0 AND t.name LIKE @Table))
+  AND (   (@list IS NULL AND (s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema))
+                         AND (t.name = @Table  OR (CHARINDEX(N'%', @Table)  > 0 AND t.name LIKE @Table)))
+       OR (@list IS NOT NULL
+           AND (CHARINDEX(N',' + s.name + N'.' + t.name + N',', @list) > 0
+                OR ((s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema))
+                    AND CHARINDEX(N',' + t.name + N',', @list) > 0))))
   AND (@ExcludeFilter IS NULL OR t.name NOT LIKE @ExcludeFilter);
 
 IF @tcnt = 0
@@ -108,8 +139,12 @@ BEGIN
     CROSS APPLY (SELECT SUM(p.rows) AS row_count FROM sys.partitions AS p
                   WHERE p.object_id = t.object_id AND p.index_id IN (0, 1)) AS r
     WHERE t.is_ms_shipped = 0 AND t.is_external = 0
-      AND (s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema))
-      AND (t.name = @Table  OR (CHARINDEX(N'%', @Table)  > 0 AND t.name LIKE @Table))
+      AND (   (@list IS NULL AND (s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema))
+                             AND (t.name = @Table  OR (CHARINDEX(N'%', @Table)  > 0 AND t.name LIKE @Table)))
+           OR (@list IS NOT NULL
+               AND (CHARINDEX(N',' + s.name + N'.' + t.name + N',', @list) > 0
+                    OR ((s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema))
+                        AND CHARINDEX(N',' + t.name + N',', @list) > 0))))
       AND (@ExcludeFilter IS NULL OR t.name NOT LIKE @ExcludeFilter)
     ORDER BY s.name, t.name;
 
@@ -165,6 +200,13 @@ DECLARE @s SYSNAME = N'', @t SYSNAME = N'', @ns SYSNAME, @nt SYSNAME, @oid INT, 
 
 SET @delay = CONVERT(CHAR(8), DATEADD(SECOND, ISNULL(@DelaySec, 0), 0), 108);
 
+-- 호환성 수준이 낮을 때 테이블별로 바로 보여줄 컬럼
+DECLARE @directCols NVARCHAR(MAX) = N'q.schema_name AS [스키마], q.table_name AS [테이블명], q.col_order AS [컬럼순서],
+       q.column_name AS [컬럼명], q.data_type AS [타입], q.total_rows AS [전체행수], q.scanned_rows AS [조회행수],
+       q.null_count AS [NULL건수], q.null_pct AS [NULL비율(%)], q.min_value AS [최소값], q.max_value AS [최대값],
+       q.min_len AS [최소길이], q.max_len AS [최대길이], q.distinct_count AS [유니크값수], q.sample_values AS [샘플값],
+       q.method AS [조회방식], q.note AS [비고]';
+
 -- 결과 표시용: 쌓아 둔 JSON을 표로 펼침
 DECLARE @showSql NVARCHAR(MAX) = N'SELECT * FROM OPENJSON(@j) WITH (
     [스키마]       NVARCHAR(128)  ''$.schema_name'',
@@ -197,8 +239,12 @@ BEGIN
     FROM sys.tables  AS t
     JOIN sys.schemas AS s ON s.schema_id = t.schema_id
     WHERE t.is_ms_shipped = 0 AND t.is_external = 0
-      AND (s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema))
-      AND (t.name = @Table  OR (CHARINDEX(N'%', @Table)  > 0 AND t.name LIKE @Table))
+      AND (   (@list IS NULL AND (s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema))
+                             AND (t.name = @Table  OR (CHARINDEX(N'%', @Table)  > 0 AND t.name LIKE @Table)))
+           OR (@list IS NOT NULL
+               AND (CHARINDEX(N',' + s.name + N'.' + t.name + N',', @list) > 0
+                    OR ((s.name = @Schema OR (CHARINDEX(N'%', @Schema) > 0 AND s.name LIKE @Schema))
+                        AND CHARINDEX(N',' + t.name + N',', @list) > 0))))
       AND (@ExcludeFilter IS NULL OR t.name NOT LIKE @ExcludeFilter)
       AND (s.name > @s OR (s.name = @s AND t.name > @t))
     ORDER BY s.name, t.name;
@@ -317,8 +363,14 @@ BEGIN
     RAISERROR(N'%s', 0, 1, @msg) WITH NOWAIT;
 
     -- 테이블 결과를 JSON 문자열로 받아 변수(@all)에 쌓음 (테이블을 만들지 않음)
-    SET @sql = N'SELECT @j = (' + @one + N'
+    IF @CanCombine = 1
+        SET @sql = N'SELECT @j = (' + @one + N'
 FOR JSON PATH, INCLUDE_NULL_VALUES)
+OPTION (MAXDOP 1, MAX_GRANT_PERCENT = 5);';
+    ELSE   -- 호환성 수준이 낮으면 테이블 결과를 바로 보여줌
+        SET @sql = N'SELECT ' + @directCols + N'
+FROM (' + @one + N') AS q
+ORDER BY q.col_order
 OPTION (MAXDOP 1, MAX_GRANT_PERCENT = 5);';
     SELECT @j = NULL, @tstart = SYSDATETIME();
     BEGIN TRY
@@ -338,7 +390,7 @@ OPTION (MAXDOP 1, MAX_GRANT_PERCENT = 5);';
                   FOR JSON PATH, INCLUDE_NULL_VALUES);
     END CATCH;
 
-    IF @j IS NOT NULL
+    IF @j IS NOT NULL AND @CanCombine = 1
     BEGIN
         SET @all = CASE WHEN @all IS NULL THEN @j
                         ELSE LEFT(@all, LEN(@all) - 1) + N',' + STUFF(@j, 1, 1, N'') END;
@@ -350,7 +402,7 @@ OPTION (MAXDOP 1, MAX_GRANT_PERCENT = 5);';
 END;
 
 -- ===== 결과: 모든 테이블을 결과 창 하나로 =====
-IF @all IS NOT NULL
+IF @all IS NOT NULL AND @CanCombine = 1
     EXEC sp_executesql @showSql, N'@j NVARCHAR(MAX)', @all;
 
 SET @msg = CONCAT(N'완료: ', @k, N'개 테이블, 오류 ', @errs, N'건, ', DATEDIFF(SECOND, @start, SYSDATETIME()), N'초',
