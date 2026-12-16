@@ -140,8 +140,10 @@ END;
 -- ===== 동적 SQL 템플릿 =====
 --   컬럼 분류 cat: S 문자 / D 날짜 / N 숫자·bit·GUID / X 통계 제외(행수·NULL만) / C 비영속 계산 컬럼(제외)
 DECLARE
+    -- 공백만 있는 값은 NULL 취급: 공백·탭·줄바꿈·NBSP·전각공백이 아닌 글자가 하나도 없으면 NULL
+    --   (첫 번째로 공백이 아닌 글자를 찾으면 바로 끝나서, 긴 텍스트도 빠름)
     @tplBlank NVARCHAR(MAX) =
-        N'CASE WHEN REPLACE(REPLACE(REPLACE(REPLACE(REPLACE({x}, CHAR(9), N''''), CHAR(10), N''''), CHAR(13), N''''), NCHAR(160), N''''), NCHAR(12288), N'''') = N'''' THEN NULL ELSE {x} END',
+        N'CASE WHEN {x} NOT LIKE N''%[^ '' + NCHAR(9) + NCHAR(10) + NCHAR(13) + NCHAR(160) + NCHAR(12288) + N'']%'' THEN NULL ELSE {x} END',
     @tplAgg NVARCHAR(MAX) =
         N'COUNT_BIG(CASE WHEN a.v{i} IS NULL THEN 1 END) AS n{i}, '
       + N'LEFT(CONVERT(NVARCHAR(MAX), MIN(a.v{i}){fmt}), @len) AS mn{i}, '
@@ -303,7 +305,14 @@ BEGIN
         SELECT ROW_NUMBER() OVER (ORDER BY c.column_id) AS i,
                CAST(ROW_NUMBER() OVER (ORDER BY c.column_id) AS NVARCHAR(10)) AS si,
                c.name  AS col,
-               ty.name AS typ,
+               ty.name + CASE   -- 타입에 길이 표시: nvarchar(max), varchar(50), decimal(18,2) 등
+                   WHEN b.base IN ('varchar', 'char', 'varbinary', 'binary')
+                        THEN N'(' + CASE WHEN c.max_length = -1 THEN N'max' ELSE CAST(c.max_length AS NVARCHAR(10)) END + N')'
+                   WHEN b.base IN ('nvarchar', 'nchar')
+                        THEN N'(' + CASE WHEN c.max_length = -1 THEN N'max' ELSE CAST(c.max_length / 2 AS NVARCHAR(10)) END + N')'
+                   WHEN b.base IN ('decimal', 'numeric')
+                        THEN N'(' + CAST(c.precision AS NVARCHAR(10)) + N',' + CAST(c.scale AS NVARCHAR(10)) + N')'
+                   ELSE N'' END AS typ,
                k.cat,
                CASE k.cat WHEN 'S' THEN REPLACE(@tplBlank, N'{x}', x.expr)
                           WHEN 'C' THEN NULL
