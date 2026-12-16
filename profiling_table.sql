@@ -138,7 +138,7 @@ BEGIN
 END;
 
 -- ===== 동적 SQL 템플릿 =====
---   컬럼 분류 cat: S 문자 / D 날짜 / N 숫자·bit·GUID / X 통계 제외(행수·NULL만) / C 비영속 계산 컬럼(제외)
+--   컬럼 분류 cat: S 문자 / D 날짜 / N 숫자·bit·GUID / B 이진(binary, varbinary(n)) / X 통계 제외(행수·NULL만) / C 비영속 계산 컬럼(제외)
 DECLARE
     -- 공백만 있는 값은 NULL 취급: 공백·탭·줄바꿈·NBSP·전각공백이 아닌 글자가 하나도 없으면 NULL
     --   (첫 번째로 공백이 아닌 글자를 찾으면 바로 끝나서, 긴 텍스트도 빠름)
@@ -320,9 +320,11 @@ BEGIN
                CASE WHEN k.cat = 'D' THEN N', 121'                                -- 날짜: 년-월-일 시각 (스타일 121)
                     WHEN b.base IN ('float', 'real') THEN N', 3'                   -- 실수: 17자리 그대로 (반올림 없음)
                     WHEN b.base IN ('money', 'smallmoney') THEN N', 2'             -- 금액: 소수 4자리 그대로
+                    WHEN k.cat = 'B' THEN N', 1'                                   -- 이진: 0x... 16진수
                     ELSE N'' END AS fmt,
-               -- 길이: 문자형은 글자 수, 정수·소수형은 문자로 바꾼 자릿수, 그 밖의 타입은 NULL
+               -- 길이: 문자형은 글자 수, 이진은 바이트 수, 정수·소수형은 문자로 바꾼 자릿수, 그 밖의 타입은 NULL
                CASE WHEN k.cat = 'S' THEN N'LEN(a.v{i})'
+                    WHEN k.cat = 'B' THEN N'DATALENGTH(a.v{i})'                    -- 이진: 바이트 수
                     WHEN k.cat = 'N' AND b.base IN ('tinyint', 'smallint', 'int', 'bigint', 'decimal', 'numeric')
                          THEN N'LEN(CONVERT(NVARCHAR(50), a.v{i}))'
                     END AS lexpr,
@@ -345,6 +347,7 @@ BEGIN
                 WHEN cc.is_persisted = 0 THEN 'C'
                 WHEN c.is_column_set = 1 THEN 'X'
                 WHEN L.is_lob = 1 AND @LobChars = 0 THEN 'X'
+                WHEN b.base IN ('binary', 'varbinary') AND c.max_length <> -1 THEN 'B'
                 WHEN b.base IN ('char', 'varchar', 'nchar', 'nvarchar', 'text', 'ntext') THEN 'S'
                 WHEN b.base IN ('date', 'datetime', 'datetime2', 'smalldatetime', 'datetimeoffset', 'time') THEN 'D'
                 WHEN b.base IN ('tinyint', 'smallint', 'int', 'bigint', 'decimal', 'numeric', 'float', 'real',
