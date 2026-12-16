@@ -158,10 +158,15 @@ DECLARE
       + N'CAST(NULL AS INT) AS ln{i}, CAST(NULL AS INT) AS lx{i}, CAST(NULL AS BIGINT) AS d{i}',
     @tplVal NVARCHAR(MAX) =
         N'({i}, N''{col}'', N''{type}'', g.n{i}, g.mn{i}, g.mx{i}, g.ln{i}, g.lx{i}, g.d{i}, {note})',
-    @tplSmp NVARCHAR(MAX) =
-        N'SELECT {i} AS ord, (SELECT STRING_AGG(LEFT(CONVERT(NVARCHAR(MAX), y.v{fmt}), @len), N'' | '') '
-      + N'FROM (SELECT {sdist}TOP (@smpN) x.v FROM (SELECT TOP (@smpRows) {v} AS v FROM {obj}{hint}) AS x '
-      + N'WHERE x.v IS NOT NULL) AS y) AS smp',
+    -- 샘플값: 앞쪽 @smpRows 행을 한 번만 읽어서 모든 컬럼의 샘플값을 같이 뽑음
+    @tplSmp NVARCHAR(MAX) = N'SELECT z.ord, STRING_AGG(LEFT(z.val, @len), N'' | '') AS smp
+      FROM (SELECT p.ord, p.val, ROW_NUMBER() OVER (PARTITION BY p.ord ORDER BY (SELECT NULL)) AS rn
+            FROM (SELECT {sdist}up.ord, up.val
+                  FROM (SELECT TOP (@smpRows) {smpcols} FROM {obj}{hint}) AS s
+                  CROSS APPLY (VALUES {smpvals}) AS up (ord, val)
+                  WHERE up.val IS NOT NULL) AS p) AS z
+      WHERE z.rn <= @smpN
+      GROUP BY z.ord',
     @tplTable NVARCHAR(MAX) = N'SELECT N''{s}'' AS schema_name, N''{t}'' AS table_name,
        u.ord AS col_order, u.col AS column_name, u.typ AS data_type,
        CAST({rows} AS BIGINT) AS total_rows, g.cnt AS scanned_rows, u.nulls AS null_count,
@@ -215,6 +220,7 @@ DECLARE @s SYSNAME = N'', @t SYSNAME = N'', @ns SYSNAME, @nt SYSNAME, @oid INT, 
         @sampled BIT, @obj NVARCHAR(600), @ts NVARCHAR(200), @hint NVARCHAR(30), @method NVARCHAR(100),
         @pkratio NVARCHAR(10), @pkyes NVARCHAR(30),
         @apply NVARCHAR(MAX), @agg NVARCHAR(MAX), @values NVARCHAR(MAX), @unions NVARCHAR(MAX),
+        @smpcols NVARCHAR(MAX), @smpvals NVARCHAR(MAX),
         @one NVARCHAR(MAX), @all NVARCHAR(MAX), @sql NVARCHAR(MAX), @failed NVARCHAR(MAX),
         @j NVARCHAR(MAX), @tstart DATETIME2, @start DATETIME2 = SYSDATETIME(),
         @delay CHAR(8), @prefix NVARCHAR(100), @opt NVARCHAR(100), @smpN INT,
@@ -270,7 +276,7 @@ BEGIN
                         ELSE N'Y?(샘플·근사)' END;
 
     -- 컬럼별 식 만들기 (메타데이터만 읽음)
-    SELECT @apply = NULL, @agg = NULL, @values = NULL, @unions = NULL;
+    SELECT @apply = NULL, @agg = NULL, @values = NULL, @unions = NULL, @smpcols = NULL, @smpvals = NULL;
     SELECT
         @apply  = STRING_AGG(CASE WHEN d.cat <> 'C'
                       THEN CAST(d.vexpr + N' AS v' + d.si AS NVARCHAR(MAX)) END, N', ')
@@ -287,14 +293,11 @@ BEGIN
                       N'{type}', REPLACE(d.typ, N'''', N'''''')),
                       N'{col}', REPLACE(d.col, N'''', N'''''')) AS NVARCHAR(MAX)), N', ')
                       WITHIN GROUP (ORDER BY d.i),
-        @unions = STRING_AGG(CASE WHEN d.cat NOT IN ('C', 'X') AND @smpN > 0
-                      THEN CAST(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(@tplSmp,
-                          N'{i}', d.si),
-                          N'{fmt}', d.fmt),
-                          N'{sdist}', @sdist),
-                          N'{hint}', @hint),
-                          N'{obj}', @obj),
-                          N'{v}', d.vexpr) AS NVARCHAR(MAX)) END, N' UNION ALL ')
+        @smpcols = STRING_AGG(CASE WHEN d.cat NOT IN ('C', 'X') AND @smpN > 0
+                      THEN CAST(d.vexpr + N' AS v' + d.si AS NVARCHAR(MAX)) END, N', ')
+                      WITHIN GROUP (ORDER BY d.i),
+        @smpvals = STRING_AGG(CASE WHEN d.cat NOT IN ('C', 'X') AND @smpN > 0
+                      THEN CAST(N'(' + d.si + N', CONVERT(NVARCHAR(MAX), s.v' + d.si + d.fmt + N'))' AS NVARCHAR(MAX)) END, N', ')
                       WITHIN GROUP (ORDER BY d.i)
     FROM (
         SELECT ROW_NUMBER() OVER (ORDER BY c.column_id) AS i,
@@ -375,8 +378,14 @@ BEGIN
                        N'{obj}', @obj),
                        N'{apply}', ISNULL(@apply, N'1 AS v0')),
                        N'{values}', @values);
-        SET @one = REPLACE(@one, N'{unions}',
-                       ISNULL(@unions, N'SELECT 0 AS ord, CAST(NULL AS NVARCHAR(MAX)) AS smp'));
+        SET @unions = CASE WHEN @smpcols IS NULL THEN N'SELECT 0 AS ord, CAST(NULL AS NVARCHAR(MAX)) AS smp'
+                           ELSE REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(@tplSmp,
+                                    N'{sdist}', @sdist),
+                                    N'{hint}', @hint),
+                                    N'{obj}', @obj),
+                                    N'{smpvals}', @smpvals),
+                                    N'{smpcols}', @smpcols) END;
+        SET @one = REPLACE(@one, N'{unions}', @unions);
 
         -- 테이블 결과를 JSON 문자열로 받아 변수(@all)에 쌓음 (테이블을 만들지 않음)
         IF @CanCombine = 1
